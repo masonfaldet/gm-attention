@@ -50,6 +50,8 @@ def _edges(n_edges: int = 400, max_frequency: int = 4, seed: int = 0):
         ({1: 3}, {2: 2}, True),  # no scalar rows at all: no real head
     ],
 )
+
+# FACTORED PATH MATCHES DIRECT PATH
 def test_the_factored_kernel_is_the_per_edge_readout_regrouped(field_in: dict, field_out: dict, bias: bool) -> None:
     fin, fout = SO2FieldType(field_in), SO2FieldType(field_out)
     kernel = SO2SteerableKernel(fin, fout, cutoff=0.3, n_radial_basis=6, radial_hidden_features=[16], bias=bias, dtype=torch.float64)

@@ -19,84 +19,31 @@ the feature values on either side of the edge.
 from __future__ import annotations
 
 import functools
-import math
 from collections.abc import Callable, Sequence
 from typing import Literal, cast
 
 import torch
-import torch.utils.checkpoint
 from torch import Tensor, nn
 
 from gm_attention.discretization.discretization import SphericalDiscretization
-from gm_attention.discretization.edge_geometry import EdgeGeometry, within_cutoff
-from gm_attention.nn import fused_attention, fused_factored, kernels
-from gm_attention.nn._scatter import gather_to_edges, scatter_add_to_nodes
+from gm_attention.discretization.edge_geometry import EdgeGeometry
+from gm_attention.nn import fused_attention, fused_factored, routing
+from gm_attention.nn.chunking import EdgeChunk, sum_over_chunks
+from gm_attention.nn._scatter import scatter_add_to_nodes, validate_node_field
 from gm_attention.nn.depthwise import SO2DepthwiseKernel, stacked_coefficients
-from gm_attention.nn.kernels import RadialBasisKind, SO2SteerableKernel
+from gm_attention.nn.kernels import SO2SteerableKernel, ValueImplementation, aggregate_messages
 from gm_attention.nn.linear import SO2Linear
+from gm_attention.nn.radial import RadialBasisKind
+from gm_attention.nn.routing import ConvolutionRoute
+from gm_attention.nn.stencil_plan import StencilPlan, StencilPlans, resolve_edges, split_edges_and_plan
+from gm_attention.nn.window import WindowKind, evaluate_aggregation_window
 from gm_attention.representations.field_type import (
     SO2FeatureField,
     SO2FieldType,
 )
 
-WindowKind = Literal["hard", "quartic"]
 # The integral alone ("none") or its sum with a pointwise intertwiner ("linear").
 SelfInteractionKind = Literal["none", "linear"]
-
-
-def evaluate_aggregation_window(
-    distances: Tensor,  # (...,)
-    radius: float,
-    kind: WindowKind,
-) -> Tensor:  # (...,)
-    """Evaluate a GM-aggregation window at the given geodesic distances.
-
-    Coordinate independence requires the aggregation-window template
-    ``c : R^d -> R_{>=0}`` to be gauge-invariant, ``c(gu) = c(u)`` for every
-    ``g`` in the structure group. For ``G = SO(2)`` this forces ``c`` to
-    depend on ``v`` only through ``r = ||v||``, so both windows are
-    functions of the geodesic distance ``r`` alone.
-
-    Parameters
-    ----------
-    distances
-        Geodesic distances ``r``, arbitrary shape.
-    radius
-        The support radius: both windows are exactly zero for ``r > radius``.
-    kind
-        - ``"hard"``: ``c(r) = 1[r <= radius]``, the indicator that
-          restricting to the edges within ``radius`` already computes.
-        - ``"quartic"``: ``c(r) = (1 - (r/radius)^2)^2`` for ``r <= radius``,
-          else ``0``. Continuously differentiable, with ``c(radius) = 0``
-          and ``c'(radius) = 0``, so a neighbor crossing the boundary of
-          the window enters or leaves without a jump.
-
-    Returns
-    -------
-    Tensor
-        Same shape as ``distances``.
-    """
-    if not (math.isfinite(radius) and radius > 0.0):
-        raise ValueError(f"radius must be finite and positive, got {radius}.")
-
-    if kind == "hard":
-        # The same tolerant comparison that selected the edges (within_cutoff),
-        # so the window never re-decides a boundary shell.
-        return within_cutoff(distances, radius).to(distances.dtype)
-
-    if kind == "quartic":
-        ratio_squared = (distances / radius) ** 2  # (...,)
-        return torch.relu(1.0 - ratio_squared) ** 2  # (...,)
-
-    raise ValueError(f"window must be 'hard' or 'quartic', got {kind!r}.")
-
-
-def _checkpointed(module: nn.Module, compute: Callable[[], dict[int, Tensor]]) -> dict[int, Tensor]:
-    """One chunk, rematerialized in backward when training (non-reentrant
-    checkpoint: closures and arbitrary returns are fine, RNG preserved)."""
-    if module.training and torch.is_grad_enabled():
-        return torch.utils.checkpoint.checkpoint(compute, use_reentrant=False)
-    return compute()
 
 
 class SO2Convolution(nn.Module):
@@ -235,7 +182,9 @@ class SO2Convolution(nn.Module):
     def forward(
         self,
         x: SO2FeatureField,
-        edges: EdgeGeometry | SphericalDiscretization,
+        edges: EdgeGeometry | SphericalDiscretization | StencilPlan | StencilPlans | None = None,
+        *,
+        plan: StencilPlan | StencilPlans | None = None,
     ) -> SO2FeatureField:
         """Aggregate node features over each node's incoming neighborhood.
 
@@ -250,7 +199,16 @@ class SO2Convolution(nn.Module):
             or a ``SphericalDiscretization``, from which the layer takes
             ``edges_within(self.cutoff)``, served from the discretization's
             radius cache (``prepare_windows`` populates it ahead of the
-            first forward).
+            first forward). A :class:`~gm_attention.nn.stencil_plan.StencilPlan`
+            or :class:`~gm_attention.nn.stencil_plan.StencilPlans` in this
+            position counts as ``plan``, as a block forwards it to its mixer.
+        plan
+            Instead of ``edges``: a plan over a stencil built at
+            ``self.cutoff``, or a ``StencilPlans`` holding one, on which the
+            layer is evaluated by
+            :func:`~gm_attention.nn.stencil_convolution.stencil_convolution`
+            on the dense fixed-grid layout, the same values to summation
+            order; ``x`` may then carry leading batch axes.
 
         Returns
         -------
@@ -258,53 +216,56 @@ class SO2Convolution(nn.Module):
             Node-level feature field of type ``field_type_out``, batch shape
             ``(n_nodes,)``.
         """
-        if isinstance(edges, SphericalDiscretization):
-            edges = edges.edges_within(self.cutoff)
+        edges, plan = split_edges_and_plan(edges, plan, self.cutoff)
+        if plan is not None:
+            from gm_attention.nn.stencil_convolution import stencil_convolution
 
-        if x.field_type != self.field_type_in:
-            raise ValueError(
-                f"Expected a field of type {self.field_type_in!r}, got "
-                f"{x.field_type!r}."
-            )
-
-        n_nodes = edges.row_ptr.shape[0] - 1
-
-        if x.batch_shape != (n_nodes,):
-            raise ValueError(
-                f"x.batch_shape must equal (n_nodes,) = ({n_nodes},), inferred "
-                f"from edges.row_ptr, got {tuple(x.batch_shape)}."
-            )
+            return stencil_convolution(self, x, plan)
+        edges = resolve_edges(edges, self.cutoff)
+        validate_node_field(x, self.field_type_in, edges)
 
         # y_i = sum_{j in N(i)} c(v_ij) w_ij K(v_ij) rho(g_{i<-j}) x_j:
         # gather x_j to edges, kernel (transport included), weighted scatter.
-        return self._finish(x, self._aggregate(x, edges))
+        # The route is the one place this call's implementation is chosen; _aggregate runs what it names.
+        route = routing.convolution_route(self, x, edges)
+        return self.add_self_interaction(x, self._aggregate(x, edges, route))
 
-    def _factored(self) -> bool:
-        """Whether the kernel is evaluated through its factored path (the
-        switch is on and the kernel is a steerable one)."""
-        return kernels.factored_enabled() and isinstance(self.kernel, SO2SteerableKernel)
-
-    def _node_products(self, x: SO2FeatureField) -> dict[tuple[int, int, str], Tensor] | None:
-        return self.kernel.node_products(x) if self._factored() else None
-
-    def _chunk_groups(self, x: SO2FeatureField, edges: EdgeGeometry, first: int, last: int, chunk: EdgeGeometry):
-        """The chunk's edges grouped by source for the fused factored kernel,
-        cached against the persistent geometry; None when not on that path."""
-        if not (self._factored() and fused_factored.enabled(self.kernel, x, chunk)):
-            return None
-        return fused_factored.source_groups(chunk.source_index, fused_factored.group_key(edges, first, last), owner=edges.edge_index)
+    def route(
+        self,
+        x: SO2FeatureField,
+        edges: EdgeGeometry | SphericalDiscretization | StencilPlan | StencilPlans | None = None,
+        *,
+        plan: StencilPlan | StencilPlans | None = None,
+        chunk_size: int | None = None,
+    ) -> ConvolutionRoute:
+        """The implementation :meth:`forward` runs for these arguments
+        (:meth:`forward_chunked` when ``chunk_size`` is given), and why each
+        fast path it passes over was declined; see
+        :mod:`gm_attention.nn.routing`. Nothing of the forward is computed.
+        A chunked forward resolves the implementation again for each chunk
+        on that chunk's own edges; the route returned describes the whole
+        edge set.
+        """
+        edges, plan = split_edges_and_plan(edges, plan, self.cutoff)
+        if plan is not None:
+            if chunk_size is not None:
+                raise TypeError("A StencilPlan evaluates the layer through forward only; chunked evaluation runs on the graph path.")
+            return routing.stencil_convolution_route(self, x.to_flat(), plan)
+        edges = resolve_edges(edges, self.cutoff)
+        return routing.chunked(routing.convolution_route(self, x, edges), self, chunk_size)
 
     def _aggregate(
-        self, x: SO2FeatureField, edges: EdgeGeometry,
+        self, x: SO2FeatureField, edges: EdgeGeometry, route: ConvolutionRoute,
         products: dict[tuple[int, int, str], Tensor] | None = None,
         groups: tuple[Tensor, Tensor, Tensor] | None = None,
     ) -> dict[int, Tensor]:
-        """Gather, apply the kernel, scatter. Shared by both forward paths.
-        Under the factored switch the kernel reads the node field and its
-        node-side mixes (``products``, shared across chunks when given);
-        a depthwise layer under ``GM_FUSED_ATTENTION`` runs the whole
-        aggregation as one fused op per direction."""
-        if self.depthwise and fused_attention.enabled_depthwise(self, x, edges):
+        """Gather, apply the kernel, scatter, by the implementation ``route``
+        names. Shared by both forward paths. Under the factored switch the
+        kernel reads the node field and its node-side mixes (``products``,
+        shared across chunks when given); a depthwise layer under
+        ``GM_FUSED_ATTENTION`` runs the whole aggregation as one fused op
+        per direction."""
+        if route.values == "fused-depthwise":
             return self._aggregate_fused(x, edges)
 
         # c(v_ij) w_ij: aggregation window times tangent-space quadrature
@@ -321,29 +282,13 @@ class SO2Convolution(nn.Module):
             else None
         )
 
-        if self._factored():
-            # The kernel in the factored order, its messages weighted and
-            # summed per target in one step (one op per direction under the
-            # fused kernel: no weighted per-edge tensor).
-            summed_by_frequency = cast(SO2SteerableKernel, self.kernel).forward_factored_aggregated(
-                x, edges, weight, products, groups
-            ).coefficients
-        else:
-            source = gather_to_edges(x, edges.source_index)  # batch=(n_edges,)
-            messages = self.kernel(source, edges)  # batch=(n_edges,), type_out
-            summed_by_frequency = {}
-            for frequency in self.field_type_out.frequencies:
-                # (n_edges, b_n) at frequency 0, (n_edges, b_n, 2) above it.
-                message = messages[frequency]
-                # One scalar per edge, broadcast over the multiplicity and
-                # coordinate axes; a scalar commutes with every rho_n.
-                per_edge_weight = weight.reshape(
-                    edges.n_edges, *([1] * (message.ndim - 1))
-                )  # (n_edges, 1[, 1])
-                # Segment sum over each target's incident edges, per row_ptr.
-                summed_by_frequency[frequency] = scatter_add_to_nodes(
-                    per_edge_weight * message, edges.row_ptr
-                )  # (n_nodes, b_n[, 2])
+        # route.values: one message per edge and a weighted segment sum over
+        # each target's incident edges ("direct"), the same from the kernel's
+        # factored order ("factored"), or the factored order and the sum as
+        # one op per direction ("fused-factored": no weighted per-edge tensor).
+        summed_by_frequency = aggregate_messages(
+            self.kernel, x, edges, weight, cast(ValueImplementation, route.values), products, groups
+        )  # (n_nodes, b_n) at frequency 0, (n_nodes, b_n, 2) above it
 
         outputs: dict[int, Tensor] = {}
         for frequency in self.field_type_out.frequencies:
@@ -372,7 +317,11 @@ class SO2Convolution(nn.Module):
         precision rather than bitwise, since the segment sum's accumulation
         order is implementation-defined. In training mode with gradients
         enabled each chunk runs under a non-reentrant checkpoint, so
-        backward rematerializes one chunk at a time.
+        backward rematerializes one chunk at a time. The scheduling is
+        :func:`~gm_attention.nn.chunking.sum_over_chunks`; this method
+        supplies what one chunk needs prepared and its computation, and
+        resolves the implementation per chunk on the chunk's own edges
+        (:func:`~gm_attention.nn.routing.convolution_route`).
 
         Parameters
         ----------
@@ -382,52 +331,29 @@ class SO2Convolution(nn.Module):
         if chunk_size < 1:
             raise ValueError(f"chunk_size must be at least 1, got {chunk_size}.")
 
-        if isinstance(edges, SphericalDiscretization):
-            edges = edges.edges_within(self.cutoff)
+        edges = resolve_edges(edges, self.cutoff)
+        validate_node_field(x, self.field_type_in, edges)
 
-        if x.field_type != self.field_type_in:
-            raise ValueError(
-                f"Expected a field of type {self.field_type_in!r}, got "
-                f"{x.field_type!r}."
+        # The factored kernel's node-side mixes, once for every chunk.
+        products = self.kernel.node_products(x) if routing.factored(self.kernel) else None
+
+        def bind(chunk: EdgeChunk) -> Callable[[], dict[int, Tensor]]:
+            """One chunk's preparation, then its aggregation as a call that holds what it reads."""
+            # The fused ops serve a registered chunk from its parent's tables instead of rebuilding them.
+            fused_attention.register_chunk(chunk.edges, edges, chunk.first, chunk.last)
+            route = routing.convolution_route(self, x, chunk.edges)
+            groups = (
+                fused_factored.chunk_groups(chunk.edges, edges, chunk.first, chunk.last)
+                if route.values == "fused-factored" else None
             )
-
-        n_nodes = edges.row_ptr.shape[0] - 1
-
-        if x.batch_shape != (n_nodes,):
-            raise ValueError(
-                f"x.batch_shape must equal (n_nodes,) = ({n_nodes},), inferred "
-                f"from edges.row_ptr, got {tuple(x.batch_shape)}."
-            )
-
-        totals: dict[int, Tensor] = {}
-        products = self._node_products(x)  # the factored kernel's node-side mixes, once for every chunk
-        for start in range(0, n_nodes, chunk_size):
-            stop = min(start + chunk_size, n_nodes)
-            # Segment boundaries, so the slice holds whole neighborhoods.
-            first, last = int(edges.row_ptr[start]), int(edges.row_ptr[stop])
-            if first == last:  # every target in this range is isolated
-                continue
-
-            span = torch.arange(first, last, device=edges.row_ptr.device)
-            chunk = edges.select(span)
-            fused_attention.register_chunk(chunk, edges, first, last)
-            groups = self._chunk_groups(x, edges, first, last, chunk)
             # Sized for the full node set: each chunk scatters into the same
             # shape and contributes zero outside its own range.
-            partial = _checkpointed(
-                self, functools.partial(self._aggregate, x, chunk, products, groups)
-            )
+            return functools.partial(self._aggregate, x, chunk.edges, route, products, groups)
 
-            for frequency, value in partial.items():
-                if frequency in totals:
-                    totals[frequency] = totals[frequency] + value
-                else:
-                    totals[frequency] = value
-
-        if not totals:  # no edges at all; forward would scatter into zeros
-            return self._finish(x, self._aggregate(x, edges))
-
-        return self._finish(x, totals)
+        totals = sum_over_chunks(bind, edges, chunk_size, module=self)
+        if totals is None:  # no edges at all; forward would scatter into zeros
+            totals = self._aggregate(x, edges, routing.convolution_route(self, x, edges))
+        return self.add_self_interaction(x, totals)
 
     def _aggregate_fused(self, x: SO2FeatureField, edges: EdgeGeometry) -> dict[int, Tensor]:
         """:meth:`_aggregate` for a depthwise kernel through the fused walk
@@ -440,10 +366,12 @@ class SO2Convolution(nn.Module):
         flat = fused_attention.forward_depthwise(self, x.to_flat(), real_coefficients, complex_coefficients, edges)
         return SO2FeatureField.from_flat(self.field_type_out, flat).coefficients
 
-    def _finish(
+    def add_self_interaction(
         self, x: SO2FeatureField, outputs: dict[int, Tensor]
     ) -> SO2FeatureField:
-        """Add the pointwise self-interaction, if this layer has one."""
+        """The layer's output from its aggregated values ``outputs``: their
+        field, plus the pointwise self-interaction of ``x`` if this layer
+        has one. The last step of every path (graph, chunked, stencil)."""
         aggregated = SO2FeatureField(self.field_type_out, outputs)
 
         if self.self_linear is None:

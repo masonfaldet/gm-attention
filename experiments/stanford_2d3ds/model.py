@@ -720,10 +720,32 @@ class GmSegformer(nn.Module):
         """Run a module."""
         return module(*args)  # type: ignore[no-any-return]
 
-    def _run_block(
-        self, block: nn.Module, x: SO2FeatureField, discretization: SphericalDiscretization
-    ) -> SO2FeatureField:
-        return self._rematerialize(block, x, discretization)
+    def _on_local(self, module: nn.Module, x: SO2FeatureField, level: TensorGridLevel) -> SO2FeatureField:
+        """Run ``module`` (a block, or a readout convolution) on its level's
+        local geometry (``TensorGridLevel.local``): the discretization on
+        the graph layout, or the stencil plans, each layer resolving its own
+        radius. A tiled hierarchy keeps its plans with the copy count and
+        its fields hold the samples' nodes sample-major, ``(B N, ...)``;
+        for the plans they are viewed as ``(B, N, ...)``, since the stencil
+        layers take leading batch axes (the norms, linears and
+        nonlinearities between them take any batch shape, and drop path
+        draws per sample along the leading axis), and viewed back after."""
+        local = level.local
+        if level.plans is None or level.copies == 1:
+            return self._rematerialize(module, x, local)
+        copies, nodes = level.copies, level.nodes_per_copy
+        if x.batch_shape != (copies * nodes,):
+            raise ValueError(
+                f"a field on a tiled level must hold its {copies} samples' {nodes} nodes sample-major, "
+                f"got batch shape {tuple(x.batch_shape)}."
+            )
+        batched = SO2FeatureField(
+            x.field_type, {f: t.reshape(copies, nodes, *t.shape[1:]) for f, t in x.coefficients.items()}
+        )
+        out = self._rematerialize(module, batched, local)
+        return SO2FeatureField(
+            out.field_type, {f: t.reshape(copies * nodes, *t.shape[2:]) for f, t in out.coefficients.items()}
+        )
 
     def encode(
         self, x: SO2FeatureField, hierarchy: TensorGridHierarchy
@@ -758,7 +780,7 @@ class GmSegformer(nn.Module):
             if str(i) in self.gravity_conditioners or self.gravity_projection_sites.get(i) == "stage":
                 feature = self._condition_gravity(i, feature, level)
             for block in cast(nn.ModuleList, self.stages[i]):
-                feature = self._run_block(block, feature, level.discretization)
+                feature = self._on_local(block, feature, level)
             feature = self.stage_norms[i](feature)
             features.append(feature)
         return features
@@ -829,7 +851,7 @@ class GmSegformer(nn.Module):
             level = hierarchy.levels[i + 1]
             if level.discretization is None:
                 raise ValueError(f"hierarchy level {i + 1} carries no same-grid discretization.")
-            readout = self._rematerialize(self.upsample_linears[i], feature, level.discretization)
+            readout = self._on_local(self.upsample_linears[i], feature, level)
             if self.gravity_readout:
                 readout = self._read_against_gravity(i, readout, feature, level)
             projected.append(readout)
@@ -894,7 +916,12 @@ class GmSegformer(nn.Module):
         hierarchy
             Built for this model's radii (``geometry.build_segformer_hierarchy``);
             its per-level radii must match the cutoffs the model was
-            constructed with.
+            constructed with. A level with stencil plans (``stencil_plans=True``
+            there) runs its blocks and readout on the dense fixed-grid
+            layout, the same function to summation order; the merges and
+            interpolations stay on their bipartite edges. A tiled hierarchy
+            (``B`` panoramas as one graph) keeps the plans: its blocks and
+            readouts run the ``B`` samples as a batch.
         """
         return self.decode(self.encode(x, hierarchy), hierarchy, x)
 

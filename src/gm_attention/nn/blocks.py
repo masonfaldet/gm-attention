@@ -24,7 +24,7 @@ from torch import Tensor, nn
 
 from gm_attention.discretization.discretization import SphericalDiscretization
 from gm_attention.discretization.edge_geometry import EdgeGeometry
-from gm_attention.nn import fused_factored
+from gm_attention.nn import routing
 from gm_attention.nn._scatter import gather_to_edges, scatter_add_to_nodes
 from gm_attention.nn.attention import SO2MHSA, ValueKind
 from gm_attention.nn.convolution import (
@@ -34,14 +34,15 @@ from gm_attention.nn.convolution import (
     evaluate_aggregation_window,
 )
 from gm_attention.nn.kernels import (
-    RadialBasisKind,
     SO2SteerableKernel,
-    factored_enabled,
+    aggregate_messages,
     transport_field,
 )
 from gm_attention.nn.linear import SO2Linear
 from gm_attention.nn.nonlinearities import SO2ScalarGatedNonlinearity
 from gm_attention.nn.normalization import SO2Dropout, SO2LayerNorm
+from gm_attention.nn.radial import RadialBasisKind
+from gm_attention.nn.routing import ConvolutionRoute
 from gm_attention.representations.field_type import SO2FeatureField, SO2FieldType
 
 #: The operator mixing information across nodes in a block: multi-head attention, or a steerable convolution over the same neighborhood.
@@ -295,8 +296,11 @@ class SO2TransformerBlock(nn.Module):
         x
             Node-level feature field of type ``field_type``.
         edges
-            Passed straight through to the internal ``SO2MHSA``; either an
-            ``EdgeGeometry`` or a ``SphericalDiscretization``.
+            Passed straight through to the mixer; either an
+            ``EdgeGeometry`` or a ``SphericalDiscretization``, or a
+            :class:`~gm_attention.nn.stencil_plan.StencilPlan` over a stencil
+            built at the block's cutoff, which evaluates the mixer on the
+            dense fixed-grid layout (see :meth:`SO2MHSA.forward`).
 
         Returns
         -------
@@ -454,48 +458,27 @@ class IcoEncode(nn.Module):
             )
 
         # y_i = sum_{j in N(i)} c(v_ij) w_ij K(v_ij) rho(g_{i<-j}) x_j with
-        # i a coarse target and j a fine source. Under the factored switch
-        # the kernel reads the fine field and its node-side mixes instead of
-        # the edge-gathered sources; the bipartite edge set is one chunk.
+        # i a coarse target and j a fine source; the bipartite edge set is
+        # one chunk.
         # c(v_ij) w_ij: aggregation window times tangent-space quadrature
         # weight, the discrete measure approximating dv.
         weight = evaluate_aggregation_window(
             edges.distances, self.cutoff, self.window
         ) * edges.tangent_quadrature_weights  # (n_edges,)
 
-        if self._factored():
-            products = self.kernel.node_products(x)
-            groups = (
-                fused_factored.source_groups(
-                    edges.source_index, fused_factored.group_key(edges, 0, int(edges.n_edges)), owner=edges.edge_index
-                )
-                if fused_factored.enabled(self.kernel, x, edges) else None
-            )
-            # The messages weighted and summed per coarse target in one step
-            # (one op per direction under the fused kernel).
-            return self.kernel.forward_factored_aggregated(x, edges, weight, products, groups)
+        # One message per fine source and a weighted segment sum per coarse
+        # target ("direct"); under the factored switch the kernel reads the
+        # fine field and its node-side mixes instead of the edge-gathered
+        # sources ("factored"), in one op per direction under the fused
+        # kernel ("fused-factored").
+        route = routing.kernel_route(self.kernel, x, edges)
+        return SO2FeatureField(self.field_type_out, aggregate_messages(self.kernel, x, edges, weight, route.values))
 
-        source = gather_to_edges(x, edges.source_index)  # type_in, (n_edges,)
-        messages = self.kernel(source, edges)  # type_out, (n_edges,)
-
-        outputs: dict[int, Tensor] = {}
-
-        for frequency in self.field_type_out.frequencies:
-            # (n_edges, b_n) at frequency 0, (n_edges, b_n, 2) above it.
-            message = messages[frequency]
-            per_edge_weight = weight.reshape(
-                edges.n_edges, *([1] * (message.ndim - 1))
-            )  # (n_edges, 1[, 1])
-            outputs[frequency] = scatter_add_to_nodes(
-                per_edge_weight * message, edges.row_ptr
-            )  # (n_coarse, b_n[, 2])
-
-        return SO2FeatureField(self.field_type_out, outputs)
-
-    def _factored(self) -> bool:
-        """Whether the kernel is evaluated through its factored path
-        (``GM_FACTORED_KERNEL``; :func:`~gm_attention.nn.kernels.factored_enabled`)."""
-        return factored_enabled()
+    def route(self, x: SO2FeatureField, edges: EdgeGeometry) -> ConvolutionRoute:
+        """The implementation :meth:`forward` runs for these arguments, and
+        why each fast path it passes over was declined; see
+        :mod:`gm_attention.nn.routing`."""
+        return routing.kernel_route(self.kernel, x, edges)
 
     def extra_repr(self) -> str:
         return (

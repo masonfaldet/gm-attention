@@ -114,7 +114,7 @@ def plan(kernel: Any) -> Plan:
     slices = kernel.field_type_out.slices()
     # Stable sort by output frequency: the routine accumulates a group in
     # registers and writes each output slot once; the mixes pack in this order.
-    ordered = sorted(kernel._blocks(), key=lambda block: slices[block[1]].start)
+    ordered = sorted(kernel.layout.blocks, key=lambda block: slices[block[1]].start)
     blocks: list[Block] = []
     wc = 0
     wr = 0
@@ -132,7 +132,7 @@ def plan(kernel: Any) -> Plan:
             angular, transport = m - n, n
         else:
             angular, transport = m + n, -n
-        blocks.append(Block((n, m, role), 1, wc, b_m, angular, transport, int(kernel._pair_powers[(n, m, role)]),
+        blocks.append(Block((n, m, role), 1, wc, b_m, angular, transport, int(kernel.layout.powers[(n, m, role)]),
                             slices[m].start, int(m == 0)))
         wc += b_m
     result = Plan(tuple(blocks), wc, wr, kernel.field_type_out.dimension, max((b.b_m for b in blocks), default=1))
@@ -227,21 +227,40 @@ def group_key(parent: Any, first: int, last: int) -> tuple:
     return (id(parent), parent.edge_index.data_ptr(), int(parent.n_edges), int(first), int(last))
 
 
-def enabled(kernel: Any, x: SO2FeatureField, edges: Any) -> bool:
-    """Whether :meth:`forward_factored` takes this path: the mode allows the
-    device, the dtype is float32/64, and the kernel's widths fit the
-    routine's register and shared-memory arrays."""
+def declined(kernel: Any, x: SO2FeatureField, edges: Any) -> str | None:
+    """Why the fused kernel does not take ``kernel`` over ``edges`` on the field ``x``, or ``None`` when it
+    does: the mode must allow the device, the dtype be float32/64, and the kernel's widths fit the routine's
+    register and shared-memory arrays."""
     if MODE == "0":
-        return False
+        return "the switch is off."
     if MODE != "cpu" and x.device.type != "cuda":
-        return False
+        return f"mode {MODE!r} runs the CUDA kernels and the field is on {x.device.type}."
     if x.dtype not in (torch.float32, torch.float64):
-        return False
+        return f"the dtype is {x.dtype}; the kernels take float32 and float64."
     p = plan(kernel)
     trunk = kernel.complex_head.in_features if kernel.complex_head is not None else kernel.real_head.in_features
-    if trunk + 1 > MAX_K or p.d_out > MAX_OUT or p.max_bm > MAX_BM or 2 * p.wc + p.wr > MAX_C:
-        return False
-    return edges.n_edges > 0
+    if trunk + 1 > MAX_K:
+        return f"the radial trunk is {trunk} wide; the kernel combines at most {MAX_K - 1} features and the constant."
+    if p.d_out > MAX_OUT:
+        return f"the output type is {p.d_out} wide; the kernel writes at most {MAX_OUT}."
+    if p.max_bm > MAX_BM:
+        return f"the widest block has output multiplicity {p.max_bm}; the kernel takes at most {MAX_BM}."
+    if 2 * p.wc + p.wr > MAX_C:
+        return f"a node's mixes are {2 * p.wc + p.wr} floats per feature; a block stages at most {MAX_C}."
+    if edges.n_edges == 0:
+        return "the edge set is empty."
+    return None
+
+
+def chunk_groups(chunk: Any, parent: Any, first: int, last: int) -> tuple[Tensor, Tensor, Tensor]:
+    """The source grouping of ``chunk``, the edges ``first .. last`` of the persistent geometry ``parent``
+    (:func:`source_groups`), cached against the parent so that a later forward over the same chunk finds it."""
+    return source_groups(chunk.source_index, group_key(parent, first, last), owner=parent.edge_index)
+
+
+def enabled(kernel: Any, x: SO2FeatureField, edges: Any) -> bool:
+    """Whether the fused kernel takes ``kernel`` over ``edges``: :func:`declined` gives no reason."""
+    return declined(kernel, x, edges) is None
 
 
 class Factored(torch.autograd.Function):
@@ -322,7 +341,7 @@ def inputs(kernel: Any, x: SO2FeatureField, edges: Any, products: dict[tuple[int
     checked against the blocks' orders."""
     if products is None:
         products = kernel.node_products(x)
-    h = kernel._trunk_hidden(edges)
+    h = kernel.radial_features(edges.distances)
     zc, zr = pack(kernel, products)
     rho = (edges.distances / kernel.radial_basis.cutoff).to(h.dtype).contiguous()
     angular = torch.view_as_real(edges.angular_phases.contiguous()).contiguous().to(h.dtype)

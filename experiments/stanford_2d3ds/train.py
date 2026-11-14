@@ -298,9 +298,12 @@ def build_experiment(
         img_size=shape, grid=grid,
         stem_rows=None if stem_rows is None else float(stem_rows),
     )
+    # model.stencil_plans=true gives the Gauss-Legendre stage levels their stencil plans, on which the
+    # model runs each stage's blocks and readout on the dense fixed-grid layout (the same function).
     hierarchy = build_segformer_hierarchy(
         shape, stage_shapes, radii, grid=grid, grid_internal=grid_internal,
         icosphere_levels=levels, lateral=str(architecture.get("decoder", "fusion")) == "fusion",
+        stencil_plans=bool(cfg.model.get("stencil_plans", False)),
         dtype=torch.float32, device=device,
     )
     for index, level in enumerate(hierarchy.levels):

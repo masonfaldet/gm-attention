@@ -23,6 +23,8 @@ from experiments.shallow_water_paper.train import (
     CONDITIONED_FIELD_TYPE,
     PROTOCOL_FILENAME,
     STATE_FIELD_TYPE,
+    build_datasets,
+    build_loaders,
     build_scalar_experiment,
 )
 from experiments.shallow_water_paper.train import main as train_main
@@ -145,6 +147,83 @@ def test_a_tiny_run_trains_writes_its_protocol_and_resumes(tmp_path: Path) -> No
     val = [row for row in rows if row["split"] == "val"]
     assert [row["epoch"] for row in val] == [0, 1]
     assert all(MONITOR_METRIC in row and "vorticity_rmse" in row for row in val)
+
+
+#: The depth-1 architecture on the 8x16 -> 4x8 Gauss-Legendre pair: radii with neighbours on both levels.
+TENSOR_GRID = [
+    "+model.tensor_grid=[8,16]", "model.architecture.multiplicity=2", "model.architecture.num_layers=1",
+    "model.architecture.deep_cutoff=1.2", "model.architecture.decode_refine_cutoff=0.6",
+]
+
+
+def test_a_depth1_config_with_a_tensor_grid_trains_on_the_gauss_legendre_pair(tmp_path: Path) -> None:
+    """``model.tensor_grid`` builds the bipartite depth-1 model on the pair with the data on the fine grid, on the
+    discretizations or, with ``model.stencil_plans``, on the plans; both steps score the same loss, the protocol
+    records the pair, the radii default to the refinement radius and one coarse row spacing, an odd shape or
+    another kind is refused, and a tiny run trains."""
+    from experiments.shallow_water.models import GmAttentionDepth1
+    from experiments.shallow_water.tensor_multiresolution import TensorGridMultiresolution
+    from experiments.shallow_water_paper.train import build_protocol, build_tensor_grid_depth1_experiments
+    from experiments.stanford_2d3ds.geometry import row_spacing
+    from gm_attention.nn.stencil_plan import StencilPlans
+
+    cpu = torch.device("cpu")
+    graph = build_scalar_experiment(_cfg(*TENSOR_GRID), cpu)
+    plans = build_scalar_experiment(_cfg(*TENSOR_GRID, "+model.stencil_plans=true"), cpu)
+    for experiment in (graph, plans):
+        model = experiment.model
+        assert isinstance(model, GmAttentionDepth1) and model.decode_mode == "bipartite"
+        assert model.encode_cutoff == pytest.approx(0.6) and model.decode_interpolate_cutoff == pytest.approx(row_spacing(4, "legendre-gauss"))
+        assert experiment.grid is not None and experiment.grid.n_nodes == 128 and not experiment.batched
+        assert isinstance(experiment.geometry, TensorGridMultiresolution) and experiment.geometry.shapes == ((8, 16), (4, 8))
+    assert all(isinstance(level, StencilPlans) for level in plans.geometry.levels)
+    plans.model.load_state_dict(graph.model.state_dict())
+    n = graph.grid.n_nodes
+    generator = torch.Generator().manual_seed(5)
+    sample = ScalarState(torch.randn(n, 3, generator=generator), torch.randn(n, 3, generator=generator))
+    with torch.no_grad():
+        a = graph.step_fn(graph.model.eval(), sample, cpu).loss
+        b = plans.step_fn(plans.model.eval(), sample, cpu).loss
+    assert torch.isfinite(a) and torch.isclose(a, b, rtol=2e-4, atol=0.0), f"graph {float(a):.6g} plans {float(b):.6g}"
+    # A micro-batch of two samples is one call whose loss is the two single losses' mean, on both paths.
+    other = ScalarState(torch.randn(n, 3, generator=generator), torch.randn(n, 3, generator=generator))
+    pair = ScalarState(torch.stack([sample.input, other.input]), torch.stack([sample.target, other.target]))
+    for experiment in (graph, plans):
+        assert experiment.batchable
+        with torch.no_grad():
+            singles = [experiment.step_fn(experiment.model, state, cpu).loss for state in (sample, other)]
+            batched = experiment.step_fn(experiment.model, pair, cpu).loss
+        assert torch.isclose(batched, torch.stack(singles).mean(), rtol=2e-4, atol=0.0), (
+            f"{type(experiment.geometry.levels[0]).__name__}: batch {float(batched):.6g}, singles' mean {float(torch.stack(singles).mean()):.6g}"
+        )
+    micro_cfg = _cfg(*TENSOR_GRID, "+model.stencil_plans=true", "training.micro_batch_size=2")
+    train_set, val_set = build_datasets(micro_cfg, plans, cpu, None)
+    loader, _, accumulation = build_loaders(micro_cfg, train_set, val_set, batched=True)
+    assert loader.batch_size == 2 and accumulation == 1  # TINY's batch_size is 2
+    protocol_micro = build_protocol(micro_cfg, None, plans)
+    assert protocol_micro["micro_batch_size"] == 2
+    protocol = build_protocol(_cfg(*TENSOR_GRID, "+model.stencil_plans=true"), None, plans)
+    assert protocol["tensor_grid"] == [8, 16] and protocol["stencil_plans"] is True and protocol["grid_subdivisions"] is None
+    assert protocol["grid_n_nodes"] == 128
+    with pytest.raises(ValueError, match="even"):
+        build_tensor_grid_depth1_experiments(_cfg(*TENSOR_GRID), cpu, shape=(7, 16))
+    with pytest.raises(ValueError, match="kind"):
+        build_tensor_grid_depth1_experiments(_cfg(bundle=SINGLE_LEVEL), cpu, shape=(8, 16))
+    # Composed before the chdir (the bundle's search path is relative to the repository root); the run happens in
+    # the run directory.
+    tiny_run = _cfg(*TENSOR_GRID, "+model.stencil_plans=true", "training.max_epochs=1", "training.lr=1e-3",
+                    "training.micro_batch_size=2")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    cwd = Path.cwd()
+    os.chdir(run_dir)
+    try:
+        train_main(tiny_run)
+    finally:
+        os.chdir(cwd)
+    assert (run_dir / "logs" / "metrics.jsonl").exists() and (run_dir / "paper_protocol.json").exists()
+    saved = json.loads((run_dir / "paper_protocol.json").read_text())
+    assert saved["tensor_grid"] == [8, 16] and saved["micro_batch_size"] == 2
 
 
 def test_the_single_level_arm_runs_on_the_paper_state_too() -> None:

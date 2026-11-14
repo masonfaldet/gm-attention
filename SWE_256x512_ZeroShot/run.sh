@@ -59,19 +59,27 @@ if [ -n "${SWE_CACHE:-}" ]; then cache_override=("data.spectral_cache_dir=${SWE_
 
 # Per-arm implementation switches, recorded in the run's paper_protocol.json;
 # they change no value beyond floating-point order.
-#   GM_FUSED_PAIRS=1          the fused pair-term kernels (gm_attention.nn.fused_pairs)
+#   GM_FACTORED_KERNEL=1      the steerable kernels in the factored order (node
+#                             products once per node), the order the fused
+#                             kernel below implements
+#   GM_FUSED_FACTORED=1       the factored kernel and its weighted segment sum
+#                             as one fused op (gm_attention.nn.fused_factored)
+#   GM_FUSED_ATTENTION=1      the scores and softmax as one fused op
+#                             (gm_attention.nn.fused_attention)
 #   GM_CHUNK_REMATERIALIZE=0  chunks keep their saved tensors instead of
 #                             recomputing their forward in the backward
 arm_env() {  # arm -> KEY=VALUE words
   case "$1" in
-    gm_l5_100) echo "GM_FUSED_PAIRS=1 GM_CHUNK_REMATERIALIZE=0" ;;
+    gm_l5_100) echo "GM_FACTORED_KERNEL=1 GM_FUSED_FACTORED=1 GM_FUSED_ATTENTION=1 GM_CHUNK_REMATERIALIZE=0" ;;
     *) ;;
   esac
 }
 
 # The fused kernels compile on first use, so the toolchain is required before any worker detaches.
 prepare_arm() {  # arm -> loads or demands the toolchain when the arm builds kernels
-  if [[ " $(arm_env "$1") " == *" GM_FUSED_PAIRS=1 "* ]] || [ "${GM_FUSED_PAIRS:-0}" = "1" ]; then
+  local env=" $(arm_env "$1") "
+  if [[ "$env" == *" GM_FUSED_FACTORED=1 "* ]] || [[ "$env" == *" GM_FUSED_ATTENTION=1 "* ]] \
+     || [ "${GM_FUSED_FACTORED:-0}" = "1" ] || [ "${GM_FUSED_ATTENTION:-0}" = "1" ]; then
     require_toolchain
   fi
 }

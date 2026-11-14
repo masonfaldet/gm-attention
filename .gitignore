@@ -5,6 +5,7 @@ __pycache__/
 .ruff_cache/
 .hypothesis/
 .mypy_cache/
+PRIVATE/
 
 # Environments (uv creates .venv; the released-baseline environment is .venv-ref, see
 # S2D3DS_128x256_Segmentation/reference/README.md)

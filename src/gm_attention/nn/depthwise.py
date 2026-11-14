@@ -25,24 +25,23 @@ radial trunk, so the parameter count is linear in the multiplicity.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import cast
 
 import torch
 from torch import Tensor, nn
 
 from gm_attention.discretization.edge_geometry import EdgeGeometry, cutoff_tolerance
-from gm_attention.nn.kernels import (
+from gm_attention.nn.kernels import SO2SteerableKernel, transport_field
+from gm_attention.nn.radial import (
     RadialBasisKind,
-    SO2SteerableKernel,
-    apply_radial_trunk,
-    split_k_linear,
-    transport_field,
+    RadialReadout,
+    stacked_radial_coefficients,
+    stacked_radial_features,
 )
 from gm_attention.representations import so2
 from gm_attention.representations.field_type import SO2FeatureField, SO2FieldType
 
 
-class SO2DepthwiseKernel(nn.Module):
+class SO2DepthwiseKernel(RadialReadout, nn.Module):
     """One steerable kernel per irrep copy, ``field_type -> field_type``.
 
     Parameters
@@ -162,21 +161,18 @@ class SO2DepthwiseKernel(nn.Module):
             )
         self.validate_edges(edges)
 
-        hidden = apply_radial_trunk(self.radial_trunk, self.radial_basis(edges.distances))  # (n_edges, width)
+        hidden = self.radial_features(edges.distances)  # (n_edges, width)
+        real_coefficients, complex_coefficients = self.radial_coefficients(hidden)
         transported = transport_field(x, edges)
 
         outputs: dict[int, Tensor] = {}
 
-        if self.real_head is not None:
-            outputs[0] = split_k_linear(hidden, self.real_head.weight, self.real_head.bias) * transported[0]
+        if real_coefficients is not None:
+            outputs[0] = real_coefficients * transported[0]
 
-        if self.complex_head is not None:
-            chunks = torch.split(
-                split_k_linear(hidden, self.complex_head.weight, self.complex_head.bias),
-                self._complex_widths, dim=1,
-            )
+        if complex_coefficients is not None:
             normalized = edges.distances / self.cutoff  # (n_edges,)
-            for frequency, chunk in zip(self._complex_frequencies, chunks, strict=True):
+            for frequency, chunk in self.split_complex_coefficients(complex_coefficients):
                 multiplicity = self.field_type.multiplicity(frequency)
                 coefficients = chunk.reshape(edges.n_edges, 2, multiplicity, 2)
                 linear = so2.as_complex(coefficients[:, 0])  # A, (n_edges, a_n)
@@ -192,15 +188,17 @@ class SO2DepthwiseKernel(nn.Module):
 
         return SO2FeatureField(self.field_type, outputs)
 
+    def split_complex_coefficients(self, coefficients: Tensor) -> list[tuple[int, Tensor]]:
+        """The complex head's output ``(n, sum_n 4 a_n)`` cut into its
+        frequencies: ``(n, (n, 4 a_n))`` pairs for every nonzero frequency
+        of the type, ascending. A frequency's ``4 a_n`` columns reshape to
+        ``(2, a_n, 2)``: every copy's ``A`` as ``(re, im)``, then every
+        copy's ``B``."""
+        chunks = torch.split(coefficients, self._complex_widths, dim=1)
+        return list(zip(self._complex_frequencies, chunks, strict=True))
+
     def extra_repr(self) -> str:
         return f"field_type={self.field_type!r}, cutoff={self.cutoff:.6g}"
-
-
-def _stacked(parameters: Sequence[Tensor | None]) -> Tensor | None:
-    """``torch.stack`` over kernels, or ``None`` when the layer has no such parameter."""
-    if parameters[0] is None:
-        return None
-    return torch.stack([cast(Tensor, p) for p in parameters])
 
 
 def stacked_coefficients(
@@ -211,28 +209,12 @@ def stacked_coefficients(
     kernel axis: the real ``(n_kernels, n_edges, a_0)`` and the complex
     ``(n_kernels, n_edges, sum_n 4 a_n)`` readouts of one radial embedding
     through the kernels' trunks, as grouped matmuls over the stacked
-    parameters (``None`` for a readout the type does not have).
+    parameters (``None`` for a readout the type does not have);
+    :func:`~gm_attention.nn.kernels.stacked_radial_features` and
+    :func:`~gm_attention.nn.kernels.stacked_radial_coefficients` on the
+    edges' distances.
     """
-    first = kernels[0]
-    first.validate_edges(edges)
-    n_kernels = len(kernels)
+    kernels[0].validate_edges(edges)
     with torch.profiler.record_function("gm::kernel/radial"):
-        embedding = first.radial_basis(edges.distances)  # (n_edges, n_basis)
-        hidden = embedding.unsqueeze(0).expand(n_kernels, -1, -1)  # (n_kernels, n_edges, n_basis)
-        trunks = [
-            [module for module in kernel.radial_trunk if isinstance(module, nn.Linear)]
-            for kernel in kernels
-        ]
-        for layer_index in range(len(trunks[0])):
-            weight = torch.stack([layers[layer_index].weight for layers in trunks])  # (n_kernels, out, in)
-            bias = _stacked([layers[layer_index].bias for layers in trunks])
-            hidden = torch.nn.functional.silu(split_k_linear(hidden, weight, bias))  # (n_kernels, n_edges, out)
-
-    def readout(heads: Sequence[nn.Linear | None]) -> Tensor | None:
-        if heads[0] is None:
-            return None
-        weight = torch.stack([cast(nn.Linear, head).weight for head in heads])  # (n_kernels, width, trunk)
-        bias = _stacked([cast(nn.Linear, head).bias for head in heads])
-        return split_k_linear(hidden, weight, bias)  # (n_kernels, n_edges, width)
-
-    return readout([kernel.real_head for kernel in kernels]), readout([kernel.complex_head for kernel in kernels])
+        hidden = stacked_radial_features(kernels, edges.distances)  # (n_kernels, n_edges, width)
+    return stacked_radial_coefficients(kernels, hidden)

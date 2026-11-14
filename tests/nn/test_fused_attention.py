@@ -19,13 +19,9 @@ from gm_attention.discretization.edge_geometry import compute_edge_geometry
 from gm_attention.discretization.frames import build_tangent_frames
 from gm_attention.discretization.grids.icosphere import build_icosphere_grid
 from gm_attention.nn import fused_attention, kernels
-from gm_attention.nn.attention import (
-    SO2MHSA,
-    SO2Attention,
-    _softmax_weights,
-    _stacked_projection,
-)
+from gm_attention.nn.attention import SO2MHSA, SO2Attention
 from gm_attention.nn.convolution import SO2Convolution
+from gm_attention.nn.graph_attention import softmax_weights, stacked_projection
 from gm_attention.representations.field_type import SO2FeatureField, SO2FieldType
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments" / "stanford_2d3ds"))
@@ -217,9 +213,10 @@ def test_the_softmax_op_matches_the_eager_weights(window: str, fused_cpu: list[s
     heads = [cast(SO2Attention, head) for head in module.heads]
     x = SO2FeatureField.from_flat(FIELD_TYPE, _leaf(n_nodes).detach())
     with torch.no_grad():
-        queries = _stacked_projection([head.query for head in heads], x)
-        keys = _stacked_projection([head.key for head in heads], x)
-        eager = _softmax_weights(heads, queries, keys, edges, module.num_heads)
+        queries = stacked_projection([head.query for head in heads], x)
+        keys = stacked_projection([head.key for head in heads], x)
+        eager = softmax_weights(queries, keys, edges, n_heads=module.num_heads, scale=heads[0]._score_scale,
+                                cutoff=heads[0].cutoff, window=heads[0].window)
         assert fused_attention.softmax_enabled(module, x, edges)
         fused = fused_attention.softmax(module, queries.to_flat(), keys.to_flat(), edges)
     assert fused_cpu == ["softmax"]

@@ -449,7 +449,7 @@ def test_the_batched_heads_take_the_factored_path_for_steerable_values(fused_cpu
     to 1e-12; the general per-edge readout is not built."""
     from test_fused_attention import _edges
 
-    from gm_attention.nn import attention
+    from gm_attention.nn import graph_attention
     from gm_attention.nn.attention import SO2MHSA
 
     field_type = SO2FieldType({0: 6, 1: 4, 2: 2})
@@ -470,8 +470,8 @@ def test_the_batched_heads_take_the_factored_path_for_steerable_values(fused_cpu
         return y.detach(), {n: p.grad.clone() for n, p in module.named_parameters() if p.grad is not None}, flat.grad.clone()
 
     calls: list[str] = []
-    original = attention._stacked_kernels
-    monkeypatch.setattr(attention, "_stacked_kernels", lambda *a, **k: (calls.append("general"), original(*a, **k))[1])
+    original = graph_attention.evaluate_stacked
+    monkeypatch.setattr(graph_attention, "evaluate_stacked", lambda *a, **k: (calls.append("general"), original(*a, **k))[1])
     monkeypatch.setattr(kernels, "FACTORED", False)
     y_general, grads_general, dx_general = run()
     assert calls == ["general"]
@@ -533,7 +533,7 @@ def _module_run(module, field_type: SO2FieldType, edges, chunk_size: int | None 
 
 @pytest.mark.parametrize("chunk_size", [None, 37])
 def test_the_sequential_heads_take_the_aggregated_op(chunk_size: int | None, fused_cpu: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """SO2Attention._attend (batched=False, the SWE arms' attention), whole or
+    """graph_attention.attend (batched=False, the SWE arms' attention), whole or
     in target-range chunks under rematerialization: the aggregated op once
     per head per chunk, outputs and every gradient to 1e-12."""
     from gm_attention.nn import attention

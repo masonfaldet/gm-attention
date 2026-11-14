@@ -34,9 +34,9 @@ source scripts/toolchain.sh
 # One CPU thread per process unless the caller says otherwise: the step is a
 # stream of small kernel launches, and torch's default pool spin-waits between them.
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
-# The fused kernels (GM_FUSED_PAIRS=1, GM_FUSED_FACTORED=1 with GM_FACTORED_KERNEL=1,
-# GM_FUSED_ATTENTION=1) compile on first use: the toolchain must be present before anything starts.
-if [ "${GM_FUSED_PAIRS:-0}" = "1" ] || [ "${GM_FUSED_FACTORED:-0}" = "1" ] || [ "${GM_FUSED_ATTENTION:-0}" = "1" ]; then require_toolchain; fi
+# The fused kernels (GM_FUSED_FACTORED=1 with GM_FACTORED_KERNEL=1, GM_FUSED_ATTENTION=1)
+# compile on first use: the toolchain must be present before anything starts.
+if [ "${GM_FUSED_FACTORED:-0}" = "1" ] || [ "${GM_FUSED_ATTENTION:-0}" = "1" ]; then require_toolchain; fi
 
 read -r -a ARMS <<< "${ARMS:-sos2_segformer}"
 read -r -a SEEDS <<< "${SEEDS:-0 1 2}"

@@ -1492,14 +1492,14 @@ def test_ico_encode_takes_the_factored_path_to_the_same_values(monkeypatch: pyte
         x[f].requires_grad_(True)
 
     monkeypatch.setattr(kernels, "FACTORED", False)
-    assert not encode._factored()
+    assert encode.route(x, down_edges).values == "direct"
     general = encode(x, down_edges)
     loss = sum((general[f] ** 2).sum() for f in general.field_type.frequencies)
     reference = torch.autograd.grad(loss, [x[f] for f in x.field_type.frequencies] + list(encode.parameters()))
 
     monkeypatch.setattr(kernels, "FACTORED", True)
     monkeypatch.setattr(fused_factored, "MODE", mode)
-    assert encode._factored()
+    assert encode.route(x, down_edges).values == ("fused-factored" if mode == "cpu" else "factored")
     ops: list[str] = []
     original_apply = fused_factored.FactoredAggregate.apply
     monkeypatch.setattr(fused_factored.FactoredAggregate, "apply", lambda *a, **k: (ops.append("aggregate"), original_apply(*a, **k))[1])

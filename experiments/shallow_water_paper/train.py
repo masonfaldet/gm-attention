@@ -26,7 +26,7 @@ import logging
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import hydra
 import torch
@@ -35,6 +35,9 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader
 from torch_harmonics.examples.losses import get_quadrature_weights
 
+from experiments.shallow_water.tensor_multiresolution import TensorGridMultiresolution, build_tensor_grid_multiresolution
+from experiments.stanford_2d3ds.geometry import row_spacing
+from gm_attention.nn.stencil_plan import DEFAULT_MAX_BUCKETS, StencilPlans
 from experiments.shallow_water_paper.data import (
     CHANNELS,
     ScalarNormalization,
@@ -77,9 +80,11 @@ PROTOCOL_FILENAME = "paper_protocol.json"
 
 #: The single-level arm: one discretization with two prepared radii instead of the depth-1 chain.
 SINGLE_LEVEL_KIND = "gm_attention_single"
+#: ``cfg.model.kind`` of the depth-1 arm.
+DEPTH1_KIND = "gm_attention_depth1"
 
 #: The forward's second argument: the depth-1 chain for GmAttentionDepth1, one level for GmAttentionSingleLevel.
-Geometry = IcosphereMultiresolution | SphericalDiscretization
+Geometry = IcosphereMultiresolution | SphericalDiscretization | StencilPlans | TensorGridMultiresolution
 
 #: The reference models: a tensor grid, batched, (batch, 4, nlat, nlon) in and (batch, 3, nlat, nlon) out.
 TENSOR_GRID_KINDS = ("attention_on_sphere", "sfno")
@@ -99,6 +104,9 @@ class ScalarExperiment:
     view: tuple[int, int] | None = None
     #: The view's grid family (tensor kinds): ``equiangular`` or ``legendre-gauss``.
     view_grid: str = "equiangular"
+    #: A GM model whose forward takes a batch of samples as one call (the tensor-grid pair, through tiling), so
+    #: ``training.micro_batch_size`` can group its single-sample steps.
+    batchable: bool = False
 
     @property
     def nodes(self) -> Tensor | None:
@@ -148,6 +156,71 @@ def resolve_device(spec: str | None) -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+class TensorGridDepth1Experiments(NamedTuple):
+    """The depth-1 architecture on a Gauss-Legendre pair, for both paths: the same model on the pair's
+    discretizations (``graph``) and on its stencil plans (``plans``), the edge counts and the pair's description."""
+
+    graph: ScalarExperiment
+    plans: ScalarExperiment
+    edges: dict[str, int]
+    info: dict[str, Any]
+
+
+def build_tensor_grid_depth1_experiments(
+    cfg: DictConfig, device: torch.device, *, shape: tuple[int, int], encode_cutoff: float | None = None,
+    interpolate_cutoff: float | None = None, max_buckets: int = DEFAULT_MAX_BUCKETS,
+) -> TensorGridDepth1Experiments:
+    """The depth-1 architecture of a ``gm_attention_depth1`` config on the Gauss-Legendre pair ``shape`` and half
+    of it, with the bipartite decoder (:mod:`experiments.shallow_water.tensor_multiresolution`): another
+    architecture than the released icosphere one, for throughput studies. The encode radius defaults to the
+    decoder's refinement radius (the reference's DISCO radius at the coarse rows), the interpolation radius to
+    one coarse row spacing; the data lives on the fine grid.
+
+    Raises
+    ------
+    ValueError
+        For an odd ``shape`` (the coarse level is half of it) or a config of another kind.
+    """
+    if str(cfg.model.get("kind", "")) != DEPTH1_KIND:
+        raise ValueError(f"the tensor-grid pair runs the {DEPTH1_KIND} architecture, got kind {cfg.model.get('kind', '?')!r}.")
+    nlat, nlon = int(shape[0]), int(shape[1])
+    if nlat % 2 or nlon % 2:
+        raise ValueError(f"the tensor-grid pair needs an even fine shape so the coarse level is half of it, got {nlat} {nlon}.")
+    fine, coarse = (nlat, nlon), (nlat // 2, nlon // 2)
+    architecture = cfg.model.architecture
+    deep, refine = float(architecture.deep_cutoff), float(architecture.decode_refine_cutoff)
+    encode = refine if encode_cutoff is None else float(encode_cutoff)
+    interpolate = row_spacing(coarse[0], "legendre-gauss") if interpolate_cutoff is None else float(interpolate_cutoff)
+    graph, plans = build_tensor_grid_multiresolution(
+        fine, coarse, encode_cutoff=encode, interpolate_cutoff=interpolate, deep_cutoff=deep, decode_refine_cutoff=refine,
+        dtype=torch.float32, device=device, max_buckets=max_buckets,
+    )
+    fine_level = graph.levels[0]
+    assert isinstance(fine_level, SphericalDiscretization) and isinstance(graph.levels[1], SphericalDiscretization)
+    grid = fine_level.grid
+    model = hydra.utils.instantiate(
+        architecture, encode_cutoff=encode, decode_mode="bipartite", decode_interpolate_cutoff=interpolate,
+        input_field_type={0: len(CHANNELS) + 1}, output_field_type={0: len(CHANNELS)},
+    ).to(device)
+    metrics = ScalarStateMetrics(grid.quadrature_weights).to(device)
+    coriolis = coriolis_channel(grid.nodes).to(device)
+    residual = bool(cfg.objective.residual)
+    edges = {
+        f"fine r={refine:.4g}": fine_level.edges_within(refine).n_edges,
+        f"coarse r={deep:.4g}": graph.levels[1].edges_within(deep).n_edges,
+        "encode (fine->coarse)": graph.hops[0].down_edges.n_edges,
+        "decode interpolate (coarse->fine)": graph.hops[0].up_edges.n_edges,
+    }
+    info = {"fine": list(fine), "coarse": list(coarse), "encode_cutoff": encode, "interpolate_cutoff": interpolate}
+    return TensorGridDepth1Experiments(
+        graph=ScalarExperiment(model=model, step_fn=scalar_step(graph, metrics, coriolis, residual=residual), grid=grid,
+                               geometry=graph, batchable=True),
+        plans=ScalarExperiment(model=model, step_fn=scalar_step(plans, metrics, coriolis, residual=residual), grid=grid,
+                               geometry=plans, batchable=True),
+        edges=edges, info=info,
+    )
+
+
 def build_scalar_experiment(cfg: DictConfig, device: torch.device) -> ScalarExperiment:
     """Build the arm ``cfg.model`` names, with a GM model's two field types
     set to the three-scalar state.
@@ -155,7 +228,12 @@ def build_scalar_experiment(cfg: DictConfig, device: torch.device) -> ScalarExpe
     Depth-1 arms get the depth-1 chain with the encode radius set to the
     hop's coarse edge length; the single-level arm gets one discretization
     with both configured radii prepared; the reference arms get their
-    tensor view with its quadrature and Coriolis map.
+    tensor view with its quadrature and Coriolis map. A depth-1 config
+    with ``model.tensor_grid: [nlat, nlon]`` runs instead on that
+    Gauss-Legendre pair with the bipartite decoder
+    (:func:`build_tensor_grid_depth1_experiments`), on its stencil plans
+    when ``model.stencil_plans`` is true (``model.tensor_grid_encode_cutoff``
+    and ``model.tensor_grid_interpolate_cutoff`` override the radii).
     """
     architecture = cfg.model.architecture
     kind = str(cfg.model.get("kind", ""))
@@ -180,6 +258,14 @@ def build_scalar_experiment(cfg: DictConfig, device: torch.device) -> ScalarExpe
             view=(nlat, nlon), view_grid=family,
         )
 
+    tensor_grid = cfg.model.get("tensor_grid")
+    if tensor_grid is not None:
+        pair = build_tensor_grid_depth1_experiments(
+            cfg, device, shape=(int(tensor_grid[0]), int(tensor_grid[1])),
+            encode_cutoff=cfg.model.get("tensor_grid_encode_cutoff"),
+            interpolate_cutoff=cfg.model.get("tensor_grid_interpolate_cutoff"),
+        )
+        return pair.plans if bool(cfg.model.get("stencil_plans", False)) else pair.graph
     level = resolve_level(cfg)
     field_types = {
         "input_field_type": {0: len(CHANNELS) + 1},
@@ -258,23 +344,41 @@ def scalar_step(
     *,
     residual: bool,
 ) -> StepFn:
-    """One sample per call; ``Trainer``'s accumulation averages several
-    into one optimizer step.
+    """One sample per call, ``(n_nodes, 3)``; ``Trainer``'s accumulation
+    averages several into one optimizer step. A batch ``(B, n_nodes, 3)``
+    runs as one call with a leading batch axis, which the stencil plans
+    take (the graph path takes one sample), and its loss is the mean of
+    the samples' losses, what the accumulation of single-sample steps
+    averages to.
 
     The Coriolis channel is appended on the way in only: under ``residual``
     the three-channel input is added to the model's three-channel update,
     so ``c`` is neither predicted nor added into the prediction.
     """
 
+    unions: dict[int, Geometry] = {1: geometry}
+
+    def union(count: int) -> Geometry:
+        """The geometry for ``count`` samples: a tensor-grid multiresolution tiled (its transfers run on the union
+        of the samples), anything else as it is (stencil plans take the batch axis directly)."""
+        if count not in unions:
+            unions[count] = geometry.tile(count) if isinstance(geometry, TensorGridMultiresolution) else geometry
+        return unions[count]
+
     def step(model: nn.Module, sample: ScalarState, device: torch.device) -> StepOutput:
+        leading = sample.input.shape[:-1]  # (n_nodes,) or (B, n_nodes)
         conditioned = SO2FeatureField(
             CONDITIONED_FIELD_TYPE,
-            {0: torch.cat([sample.input, coriolis.unsqueeze(-1)], dim=-1)},
+            {0: torch.cat([sample.input, coriolis.expand(*leading).unsqueeze(-1)], dim=-1)},
         )
-        update = model(conditioned, geometry)[0]  # (n_nodes, 3)
+        update = model(conditioned, union(int(leading[0]) if len(leading) == 2 else 1))[0]  # (*leading, 3)
         prediction = sample.input + update if residual else update
 
-        result = metrics(prediction, sample.target)
+        if sample.input.ndim == 2:
+            result = metrics(prediction, sample.target)
+        else:
+            per_sample = [metrics(prediction[b], sample.target[b]) for b in range(sample.input.shape[0])]
+            result = {name: torch.stack([r[name] for r in per_sample]).mean() for name in per_sample[0]}
         return StepOutput(
             loss=result[MONITOR_METRIC],
             metrics={name: float(value.detach()) for name, value in result.items()},
@@ -374,6 +478,10 @@ def build_loaders(
     ``accumulation_steps=batch_size``; the reference batches normally and
     accumulates nothing, unless ``training.micro_batch_size`` splits its
     batch into micro-batches whose gradients accumulate to the same step.
+    A GM experiment that is ``batchable`` (the tensor-grid pair) is passed
+    ``batched=True`` when ``micro_batch_size`` is set, and then takes
+    micro-batches of that many samples as one call, their losses averaged
+    per micro-batch and accumulated to the same step.
     The shuffle order has its own seed; a resume fast-forwards it so epoch
     ``N`` of a resumed run sees the order epoch ``N`` would have had.
     """
@@ -451,7 +559,10 @@ def build_protocol(
         "solver_substeps": int(cfg.data.solver_substeps),
         "mach": float(cfg.data.mach),
         "omega": float(cfg.data.omega),
-        "grid_subdivisions": None if experiment.batched else resolve_level(cfg),
+        "grid_subdivisions": None if experiment.batched or cfg.model.get("tensor_grid") is not None else resolve_level(cfg),
+        "tensor_grid": None if cfg.model.get("tensor_grid") is None else [int(v) for v in cfg.model.tensor_grid],
+        "stencil_plans": bool(cfg.model.get("stencil_plans", False)),
+        "micro_batch_size": None if cfg.training.get("micro_batch_size") is None else int(cfg.training.micro_batch_size),
         "grid_n_nodes": experiment.n_nodes,
         "model_view": list(experiment.view) if experiment.view is not None else None,
         "model_view_grid": experiment.view_grid if experiment.view is not None else None,
@@ -545,8 +656,12 @@ def main(cfg: DictConfig) -> None:
     resume_from, completed_epochs = _resume_point(cfg)
 
     train_dataset, val_dataset = build_datasets(cfg, experiment, device, normalization)
+    micro = cfg.training.get("micro_batch_size")
+    batched = experiment.batched or (experiment.batchable and micro is not None)
+    if batched and not experiment.batched:
+        log.info("micro-batches of %s samples per call, %d samples per optimizer step", micro, int(cfg.training.batch_size))
     train_loader, val_loader, accumulation_steps = build_loaders(
-        cfg, train_dataset, val_dataset, batched=experiment.batched, skip_epochs=completed_epochs
+        cfg, train_dataset, val_dataset, batched=batched, skip_epochs=completed_epochs
     )
 
     optimizer = torch.optim.Adam(

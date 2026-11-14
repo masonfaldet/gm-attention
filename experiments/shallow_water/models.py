@@ -14,7 +14,7 @@ is ``(n_nodes,)`` and batching is handled by the training loop.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, cast
 
 import torch
@@ -24,10 +24,14 @@ from torch_harmonics.examples.models.s2transformer import SphericalTransformer
 from torch_harmonics.examples.models.sfno import SphericalFourierNeuralOperator
 
 from gm_attention.discretization.discretization import SphericalDiscretization
+from gm_attention.discretization.edge_geometry import EdgeGeometry
+from gm_attention.nn.stencil_plan import StencilPlans
 from gm_attention.discretization.grids.icosphere import IcosphereMultiresolution
+from experiments.shallow_water.tensor_multiresolution import TensorGridMultiresolution
 from gm_attention.nn.blocks import (
     IcoDecode,
     IcoEncode,
+    IcoLowPassRestriction,
     MixerKind,
     NonlinearityKind,
     SO2TransformerBlock,
@@ -47,9 +51,22 @@ from gm_attention.representations.field_type import (
 
 # The fine -> coarse path of the depth-1 hop: IcoEncode's gauge-steerable integral.
 EncodeModeKind = Literal["learned_integral"]
+#: How the depth-1 model upsamples the coarse level: through the icosphere's nesting (``IcoDecode``) or, on
+#: grids that do not nest, through a bipartite low-pass interpolation ahead of the refinement convolution.
+DecodeModeKind = Literal["icosphere", "bipartite"]
 # Initialization of the fine skip. The residual objective adds the model
 # input outside the network, so the skip starts at zero.
 FineSkipInit = Literal["zero"]
+
+
+def _fold_batch(x: SO2FeatureField) -> SO2FeatureField:
+    """``(B, n, ...)`` -> ``(B n, ...)``: a batch of samples as the union's sample-major nodes."""
+    return SO2FeatureField(x.field_type, {f: t.reshape(-1, *t.shape[2:]) for f, t in x.coefficients.items()})
+
+
+def _unfold_batch(x: SO2FeatureField, copies: int) -> SO2FeatureField:
+    """``(B n, ...)`` -> ``(B, n, ...)``, the inverse of :func:`_fold_batch`."""
+    return SO2FeatureField(x.field_type, {f: t.reshape(copies, -1, *t.shape[1:]) for f, t in x.coefficients.items()})
 
 
 def _add_fields(a: SO2FeatureField, b: SO2FeatureField) -> SO2FeatureField:
@@ -218,6 +235,69 @@ def build_sfno_reference(
     )
 
 
+class BipartiteDecode(nn.Module):
+    """Upsample a coarse field to a fine grid that does not nest it, then refine it.
+
+    :class:`~gm_attention.nn.blocks.IcoDecode`'s first step averages each new fine node's two parents, which needs
+    the icosphere's nesting. Here the first step is the normalized low-pass interpolation of
+    :class:`~gm_attention.nn.blocks.IcoLowPassRestriction` over coarse -> fine bipartite edges, a fixed,
+    transport-equivariant, constant-preserving average (the SegFormer decoder's interpolation), and the second
+    step is the same fine-to-fine :class:`~gm_attention.nn.convolution.SO2Convolution` that maps ``field_type_in``
+    to ``field_type_out``. The two steps are exposed separately (:meth:`interpolate`, :attr:`conv`) so a model can
+    run the convolution on stencil plans with a leading batch axis while the interpolation runs on the union's
+    edges.
+
+    Parameters
+    ----------
+    field_type_in, field_type_out
+        The coarse field's type (and the interpolation's output type) and the fine output's type.
+    interpolate_cutoff
+        The interpolation's radius, around one coarse-grid spacing: wide enough for every fine node to see a
+        coarse node.
+    cutoff, window, self_interaction, n_radial_basis, radial_hidden_features, radial_basis, bias, dtype, device
+        The refinement convolution's, as :class:`~gm_attention.nn.blocks.IcoDecode` takes them.
+    """
+
+    def __init__(
+        self,
+        field_type_in: SO2FieldType,
+        field_type_out: SO2FieldType,
+        *,
+        interpolate_cutoff: float,
+        cutoff: float,
+        window: WindowKind = "hard",
+        self_interaction: SelfInteractionKind = "none",
+        n_radial_basis: int = 8,
+        radial_hidden_features: Sequence[int] = (16,),
+        radial_basis: RadialBasisKind = "gaussian",
+        bias: bool = True,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> None:
+        super().__init__()
+        self.field_type_in = field_type_in
+        self.field_type_out = field_type_out
+        self.interpolate = IcoLowPassRestriction(field_type_in, cutoff=interpolate_cutoff, window="quartic")
+        self.conv = SO2Convolution(
+            field_type_in, field_type_out, cutoff=cutoff, window=window, self_interaction=self_interaction,
+            n_radial_basis=n_radial_basis, radial_hidden_features=radial_hidden_features, radial_basis=radial_basis,
+            bias=bias, dtype=dtype, device=device,
+        )
+
+    def forward(
+        self, x: SO2FeatureField, upsample_edges: EdgeGeometry, fine_edges: EdgeGeometry | SphericalDiscretization | StencilPlans
+    ) -> SO2FeatureField:
+        """The interpolation over ``upsample_edges`` (coarse -> fine) and the refinement on ``fine_edges``."""
+        return self.conv(self.interpolate(x, upsample_edges), fine_edges)  # type: ignore[no-any-return]
+
+    def forward_chunked(
+        self, x: SO2FeatureField, upsample_edges: EdgeGeometry, fine_edges: EdgeGeometry | SphericalDiscretization,
+        *, chunk_size: int,
+    ) -> SO2FeatureField:
+        """:meth:`forward` with the refinement convolution chunked by target range (the interpolation whole)."""
+        return self.conv.forward_chunked(self.interpolate(x, upsample_edges), fine_edges, chunk_size=chunk_size)  # type: ignore[no-any-return]
+
+
 class GmAttentionDepth1(nn.Module):
     """One-hop GM model: input and output on the fine level of a depth-1
     icosphere multiresolution, the transformer stack one level down.
@@ -287,6 +367,18 @@ class GmAttentionDepth1(nn.Module):
         Self-interaction mode of the decoder's refinement convolution:
         ``"none"``, or ``"linear"`` for a pointwise intertwiner alongside
         the integral, as for the deep convolutions.
+    decode_mode
+        ``"icosphere"`` (default): :class:`~gm_attention.nn.blocks.IcoDecode`,
+        whose upsample averages each new fine node's two parents through
+        the icosphere's nesting. ``"bipartite"``: :class:`BipartiteDecode`,
+        a normalized low-pass interpolation over coarse -> fine edges at
+        ``decode_interpolate_cutoff`` ahead of the same refinement
+        convolution, for levels that do not nest (a tensor-grid pair,
+        :mod:`experiments.shallow_water.tensor_multiresolution`); another
+        architecture, not the released one.
+    decode_interpolate_cutoff
+        The bipartite decoder's interpolation radius; required with
+        ``decode_mode="bipartite"`` and refused otherwise.
     window, nonlinearity, dropout, n_radial_basis, radial_hidden_features,
     radial_basis, bias, dtype, device
         Passed through to every ``SO2Convolution``/``SO2TransformerBlock``:
@@ -321,6 +413,8 @@ class GmAttentionDepth1(nn.Module):
         gradient_checkpointing: bool = False,
         evaluation_chunk_size: int | None = None,
         decode_self_interaction: SelfInteractionKind = "none",
+        decode_mode: DecodeModeKind = "icosphere",
+        decode_interpolate_cutoff: float | None = None,
         n_radial_basis: int = 8,
         radial_hidden_features: Sequence[int] = (16,),
         radial_basis: RadialBasisKind = "gaussian",
@@ -339,6 +433,16 @@ class GmAttentionDepth1(nn.Module):
             raise ValueError(
                 f"encode_mode must be 'learned_integral', got {encode_mode!r}."
             )
+        if decode_mode not in ("icosphere", "bipartite"):
+            raise ValueError(f"decode_mode must be 'icosphere' or 'bipartite', got {decode_mode!r}.")
+        if decode_mode == "bipartite" and not (decode_interpolate_cutoff is not None and float(decode_interpolate_cutoff) > 0.0):
+            raise ValueError(
+                f"decode_mode='bipartite' needs a positive decode_interpolate_cutoff, got {decode_interpolate_cutoff!r}."
+            )
+        if decode_mode == "icosphere" and decode_interpolate_cutoff is not None:
+            raise ValueError("decode_interpolate_cutoff belongs to decode_mode='bipartite'; the icosphere decoder has no interpolation radius.")
+        self.decode_mode: DecodeModeKind = decode_mode
+        self.decode_interpolate_cutoff = None if decode_interpolate_cutoff is None else float(decode_interpolate_cutoff)
 
         self.input_field_type = (
             CONDITIONED_FIELD_TYPE
@@ -381,15 +485,28 @@ class GmAttentionDepth1(nn.Module):
             ]
         )
 
-        self.decode = IcoDecode(
-            self.hidden_field_type, self.output_field_type,
-            cutoff=decode_refine_cutoff, window=window,
-            self_interaction=decode_self_interaction,
-            n_radial_basis=n_radial_basis,
-            radial_hidden_features=radial_hidden_features,
-            radial_basis=radial_basis,
-            bias=bias, dtype=dtype, device=device,
-        )
+        self.decode: nn.Module
+        if decode_mode == "icosphere":
+            self.decode = IcoDecode(
+                self.hidden_field_type, self.output_field_type,
+                cutoff=decode_refine_cutoff, window=window,
+                self_interaction=decode_self_interaction,
+                n_radial_basis=n_radial_basis,
+                radial_hidden_features=radial_hidden_features,
+                radial_basis=radial_basis,
+                bias=bias, dtype=dtype, device=device,
+            )
+        else:
+            self.decode = BipartiteDecode(
+                self.hidden_field_type, self.output_field_type,
+                interpolate_cutoff=float(cast(float, decode_interpolate_cutoff)),
+                cutoff=decode_refine_cutoff, window=window,
+                self_interaction=decode_self_interaction,
+                n_radial_basis=n_radial_basis,
+                radial_hidden_features=radial_hidden_features,
+                radial_basis=radial_basis,
+                bias=bias, dtype=dtype, device=device,
+            )
 
         self.fine_skip = SO2Linear(
             self.input_field_type, self.output_field_type,
@@ -406,7 +523,7 @@ class GmAttentionDepth1(nn.Module):
         self.evaluation_chunk_size = evaluation_chunk_size
 
     def forward(
-        self, x: SO2FeatureField, geometry: IcosphereMultiresolution
+        self, x: SO2FeatureField, geometry: IcosphereMultiresolution | TensorGridMultiresolution
     ) -> SO2FeatureField:
         """Apply the model.
 
@@ -414,14 +531,21 @@ class GmAttentionDepth1(nn.Module):
         ----------
         x
             Conditioned field of type ``{0: 2, 1: 1}`` on ``geometry``'s
-            finest level.
+            finest level, or, on a geometry that is the union of ``B``
+            samples (``TensorGridMultiresolution.tile``), either the union's
+            sample-major field ``(B n,)`` or a batch ``(B, n)``, returned in
+            the same layout.
         geometry
             A **depth-1**
-            :class:`~gm_attention.discretization.grids.icosphere.IcosphereMultiresolution`,
-            built once from the same grid ``x`` lives on. Its
-            ``levels[1]`` coverage radius and ``hops[0]`` edge geometry must
-            match the cutoffs this model was constructed with; nothing here
-            re-derives or checks that.
+            :class:`~gm_attention.discretization.grids.icosphere.IcosphereMultiresolution`
+            (with the icosphere decoder) or
+            :class:`~experiments.shallow_water.tensor_multiresolution.TensorGridMultiresolution`
+            (with the bipartite one), built once from the same grid ``x``
+            lives on. Its ``levels[1]`` coverage radius and ``hops[0]`` edge
+            geometry must match the cutoffs this model was constructed
+            with; nothing here re-derives or checks that. A level given as
+            stencil plans runs its layers on the dense fixed-grid layout, a
+            union's samples as a leading batch axis.
 
         Returns
         -------
@@ -439,20 +563,56 @@ class GmAttentionDepth1(nn.Module):
                 f"GmAttentionDepth1 needs a depth-1 multiresolution, got depth "
                 f"{geometry.depth}."
             )
+        copies = int(getattr(geometry, "copies", 1))
+        batched = copies > 1 and len(x.batch_shape) == 2 and x.batch_shape[0] == copies
+        if batched:
+            # The transfers run on the union's tiled edges: the samples' nodes sample-major.
+            x = _fold_batch(x)
+        if copies > 1 and not isinstance(self.decode, BipartiteDecode):
+            raise ValueError("the icosphere decoder takes one sample per call; a union of samples needs decode_mode='bipartite'.")
 
         coarse = self.encode(x, geometry.hops[0].down_edges)
         for block in self.blocks:
-            coarse = self._run_block(block, coarse, geometry.levels[1])
+            coarse = self._on_level(lambda f, b=block: self._run_block(b, f, geometry.levels[1]), coarse, geometry.levels[1], copies)
 
-        decoded = (
-            self.decode(coarse, geometry.hops[0].up_edges, geometry.levels[0])
-            if self.evaluation_chunk_size is None or self.training
-            else self.decode.forward_chunked(
-                coarse, geometry.hops[0].up_edges, geometry.levels[0],
-                chunk_size=self.evaluation_chunk_size,
+        if isinstance(self.decode, BipartiteDecode):
+            upsampled = self.decode.interpolate(coarse, geometry.hops[0].up_edges)
+            decoded = self._on_level(lambda f: self._refine(f, geometry.levels[0]), upsampled, geometry.levels[0], copies)
+        else:
+            decoded = (
+                self.decode(coarse, geometry.hops[0].up_edges, geometry.levels[0])
+                if self.evaluation_chunk_size is None or self.training
+                else self.decode.forward_chunked(
+                    coarse, geometry.hops[0].up_edges, geometry.levels[0],
+                    chunk_size=self.evaluation_chunk_size,
+                )
             )
-        )
-        return _add_fields(decoded, self.fine_skip(x))
+        out = _add_fields(decoded, self.fine_skip(x))
+        return _unfold_batch(out, copies) if batched else out
+
+    def _refine(self, x: SO2FeatureField, local: SphericalDiscretization | StencilPlans) -> SO2FeatureField:
+        """The bipartite decoder's refinement convolution on the fine level: chunked by target range outside
+        training when ``evaluation_chunk_size`` is set and the level is a discretization (plans run whole)."""
+        conv = cast(BipartiteDecode, self.decode).conv
+        if self.evaluation_chunk_size is not None and not self.training and not isinstance(local, StencilPlans):
+            return conv.forward_chunked(x, local, chunk_size=self.evaluation_chunk_size)  # type: ignore[no-any-return]
+        return conv(x, local)  # type: ignore[no-any-return]
+
+    @staticmethod
+    def _on_level(
+        run: Callable[[SO2FeatureField], SO2FeatureField], x: SO2FeatureField,
+        local: SphericalDiscretization | StencilPlans, copies: int,
+    ) -> SO2FeatureField:
+        """``run(x)`` on a level's geometry; on the stencil plans of a union of ``copies`` samples the union's
+        sample-major field ``(copies n, ...)`` is viewed as ``(copies, n, ...)`` for the run (the stencil layers
+        take leading batch axes) and viewed back after."""
+        if copies == 1 or not isinstance(local, StencilPlans):
+            return run(x)
+        if len(x.batch_shape) != 1 or x.batch_shape[0] % copies:
+            raise ValueError(f"a union of {copies} samples needs a sample-major node axis divisible by {copies}, got batch shape {tuple(x.batch_shape)}.")
+        nodes = x.batch_shape[0] // copies
+        batched = SO2FeatureField(x.field_type, {f: t.reshape(copies, nodes, *t.shape[1:]) for f, t in x.coefficients.items()})
+        return _fold_batch(run(batched))
 
     def _run_block(
         self,
@@ -480,6 +640,7 @@ class GmAttentionDepth1(nn.Module):
         return (
             f"input={self.input_field_type!r}, hidden={self.hidden_field_type!r}, "
             f"output={self.output_field_type!r}, encode_mode={self.encode_mode!r}, "
+            f"decode_mode={self.decode_mode!r}, decode_interpolate_cutoff={self.decode_interpolate_cutoff}, "
             f"gradient_checkpointing={self.gradient_checkpointing}, "
             f"evaluation_chunk_size={self.evaluation_chunk_size}"
         )
@@ -614,18 +775,19 @@ class GmAttentionSingleLevel(nn.Module):
         self.fine_skip_init: FineSkipInit = fine_skip_init
 
     def _run_layer(
-        self, module: nn.Module, x: SO2FeatureField, discretization: SphericalDiscretization
+        self, module: nn.Module, x: SO2FeatureField, discretization: SphericalDiscretization | StencilPlans
     ) -> SO2FeatureField:
         """Apply ``module`` chunked when ``chunk_size`` is set, whole
-        otherwise; the same function either way."""
-        if self.chunk_size is None:
+        otherwise; the same function either way. Stencil plans run whole:
+        the dense fixed-grid path holds nothing per edge to chunk."""
+        if self.chunk_size is None or isinstance(discretization, StencilPlans):
             return module(x, discretization)
         return module.forward_chunked(  # type: ignore[operator]
             x, discretization, chunk_size=self.chunk_size
         )
 
     def forward(
-        self, x: SO2FeatureField, discretization: SphericalDiscretization
+        self, x: SO2FeatureField, discretization: SphericalDiscretization | StencilPlans
     ) -> SO2FeatureField:
         """Apply the model.
 
@@ -636,7 +798,12 @@ class GmAttentionSingleLevel(nn.Module):
         discretization
             The one level every layer aggregates over; each layer resolves
             its own radius through ``edges_within``, so both cutoffs must
-            have been prepared on it.
+            have been prepared on it. Or the
+            :class:`~gm_attention.nn.stencil_plan.StencilPlans` of a tensor
+            grid in the coordinate gauge at both cutoffs
+            (:func:`~gm_attention.nn.stencil_plan.build_tensor_grid_geometry`),
+            on which every layer runs on the dense fixed-grid layout, the
+            same function to summation order.
         """
         if x.field_type != self.input_field_type:
             raise ValueError(

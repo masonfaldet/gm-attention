@@ -34,6 +34,7 @@ import torch
 from torch import Tensor
 
 from gm_attention.nn._scatter import scatter_add_to_nodes
+from gm_attention.nn.window import softmax_bias
 
 MAX_H, MAX_F, MAX_D, MAX_SLOTS, DESC = 8, 8, 512, 8192, 5
 #: The CUDA kernels' block (attention_cuda.cu THREADS) and the dynamic
@@ -227,15 +228,9 @@ def geometry(edges: Any, cutoff: float, window: str, dtype: torch.dtype) -> Geom
     if held is not None and held[0]() is edges.row_ptr:
         _GEOMETRIES.move_to_end(key)
         return held[1]
-    from gm_attention.nn.convolution import (
-        evaluate_aggregation_window,  # here, not at import: convolution imports this module
-    )
-
-    tiny = torch.finfo(dtype).tiny
     distances = edges.distances.to(dtype)
     quadrature = edges.tangent_quadrature_weights.to(dtype)
-    window_values = evaluate_aggregation_window(distances, cutoff, window)  # type: ignore[arg-type]
-    bias = torch.log(window_values.clamp_min(tiny)) + torch.log(quadrature.clamp_min(tiny))
+    bias, inside, window_values = softmax_bias(distances, quadrature, cutoff, window)  # type: ignore[arg-type]
     row_ptr = edges.row_ptr.contiguous()
     max_degree = int((row_ptr[1:] - row_ptr[:-1]).max()) if row_ptr.numel() > 1 else 0
     result = Geometry(
@@ -244,7 +239,7 @@ def geometry(edges: Any, cutoff: float, window: str, dtype: torch.dtype) -> Geom
         (distances / cutoff).contiguous(),
         (window_values * quadrature).contiguous(),
         bias.contiguous(),
-        (window_values > 0.0).to(torch.uint8).contiguous(),
+        inside.to(torch.uint8).contiguous(),
         row_ptr,
         edges.source_index.contiguous(),
         max_degree,
@@ -255,31 +250,60 @@ def geometry(edges: Any, cutoff: float, window: str, dtype: torch.dtype) -> Geom
     return result
 
 
-def softmax_enabled(mhsa: Any, x: Any, edges: Any) -> bool:
-    """Whether :func:`attention._attend_batched` takes the scores-and-softmax
-    op for a layer whose values are not separable (steerable value kernels,
-    whose messages come from the factored kernel): the mode allows the
-    device, the dtype is float32/64, and the layout fits the bounds. Only
-    the transport phases of the heads' own orders are read."""
+def _declined_common(x: Any) -> str | None:
+    """The reasons every op of this module shares: the mode, the device, the dtype."""
     if MODE == "0":
-        return False
+        return "the switch is off."
     if MODE != "cpu" and x.device.type != "cuda":
-        return False
+        return f"mode {MODE!r} runs the CUDA kernels and the field is on {x.device.type}."
     if x.dtype not in (torch.float32, torch.float64):
-        return False
-    if mhsa.num_heads > MAX_H:
-        return False
-    p = plan(mhsa)
-    if len(p.rows) > MAX_F or p.width > MAX_D or max((n for n, _, _, _, _ in p.rows), default=0) > edges.max_frequency:
-        return False
+        return f"the dtype is {x.dtype}; the kernels take float32 and float64."
+    return None
+
+
+def _declined_layout(p: Plan, heads: int, cutoff: float, window: str, x: Any, edges: Any) -> str | None:
+    """Why ``heads`` heads laid out as ``p`` do not fit the scores-and-softmax kernel over ``edges``, or
+    ``None`` when they do: the layout must fit the kernel's bounds and the largest neighbourhood a block's
+    slots and shared memory (the backward stages two copies of the neighbourhood's slots beside the query and
+    gradient rows). Only the transport phases of the heads' own orders are read."""
+    if len(p.rows) > MAX_F:
+        return f"the attention type has {len(p.rows)} frequencies; the kernel takes at most {MAX_F}."
+    if p.width > MAX_D:
+        return f"the heads' direct sum is {p.width} wide; the kernel takes at most {MAX_D}."
+    order = max((n for n, _, _, _, _ in p.rows), default=0)
+    if order > edges.max_frequency:
+        return f"the attention type reaches frequency {order} and the edges tabulate phases up to order {edges.max_frequency}."
     if edges.n_edges == 0:
-        return False
-    slots = geometry(edges, mhsa.cutoff, mhsa.heads[0].window, x.dtype).max_degree * mhsa.num_heads
-    smem_backward = (p.width + 2 * slots + (THREADS // 32) * mhsa.num_heads) * torch.finfo(x.dtype).bits // 8
+        return "the edge set is empty."
+    slots = geometry(edges, cutoff, window, x.dtype).max_degree * heads
+    smem_backward = (p.width + 2 * slots + (THREADS // 32) * heads) * torch.finfo(x.dtype).bits // 8
     limit = MAX_SMEM
     if x.device.type == "cuda":
         limit = getattr(torch.cuda.get_device_properties(x.device), "shared_memory_per_block_optin", MAX_SMEM)
-    return slots <= MAX_SLOTS and smem_backward <= limit
+    if slots > MAX_SLOTS:
+        return f"the largest neighbourhood takes {slots} slots over the heads; a block holds at most {MAX_SLOTS}."
+    if smem_backward > limit:
+        return f"the backward needs {smem_backward} bytes of shared memory per block and the device grants {limit}."
+    return None
+
+
+def declined_softmax(mhsa: Any, x: Any, edges: Any) -> str | None:
+    """Why the batched multi-head attention does not take the scores-and-softmax op for a layer whose values
+    are not separable (steerable value kernels, whose messages come from the value kernels), or ``None`` when
+    it does: the mode must allow the device, the dtype be float32/64, and the heads fit the kernel
+    (:func:`_declined_layout`)."""
+    reason = _declined_common(x)
+    if reason is not None:
+        return reason
+    if mhsa.num_heads > MAX_H:
+        return f"the layer has {mhsa.num_heads} heads; the kernel takes at most {MAX_H}."
+    return _declined_layout(plan(mhsa), mhsa.num_heads, mhsa.cutoff, mhsa.heads[0].window, x, edges)
+
+
+def softmax_enabled(mhsa: Any, x: Any, edges: Any) -> bool:
+    """Whether the batched multi-head attention takes the scores-and-softmax op: :func:`declined_softmax`
+    gives no reason."""
+    return declined_softmax(mhsa, x, edges) is None
 
 
 def plan_head(head: Any) -> Plan:
@@ -288,42 +312,41 @@ def plan_head(head: Any) -> Plan:
     return _plan(head, head.field_type_attn, head.field_type_attn, 1)
 
 
+def declined_softmax_head(head: Any, x: Any, edges: Any) -> str | None:
+    """:func:`declined_softmax` for one head (an :class:`~gm_attention.nn.attention.SO2Attention`)."""
+    reason = _declined_common(x)
+    if reason is not None:
+        return reason
+    return _declined_layout(plan_head(head), 1, head.cutoff, head.window, x, edges)
+
+
 def softmax_head_enabled(head: Any, x: Any, edges: Any) -> bool:
-    """:func:`softmax_enabled` for one head (``SO2Attention._attend``)."""
-    if MODE == "0":
-        return False
-    if MODE != "cpu" and x.device.type != "cuda":
-        return False
-    if x.dtype not in (torch.float32, torch.float64):
-        return False
-    p = plan_head(head)
-    if len(p.rows) > MAX_F or p.width > MAX_D or max((n for n, _, _, _, _ in p.rows), default=0) > edges.max_frequency:
-        return False
+    """:func:`softmax_enabled` for one head (an :class:`~gm_attention.nn.attention.SO2Attention`)."""
+    return declined_softmax_head(head, x, edges) is None
+
+
+def declined_depthwise(conv: Any, x: Any, edges: Any) -> str | None:
+    """Why a depthwise :class:`~gm_attention.nn.convolution.SO2Convolution` does not take the fused walk, or
+    ``None`` when it does: the mode must allow the device, the dtype be float32/64, and the layout fit the
+    kernel's bounds (no neighbourhood bound: the walk holds nothing per edge)."""
+    reason = _declined_common(x)
+    if reason is not None:
+        return reason
+    p = plan_depthwise(conv)
+    if len(p.rows) > MAX_F:
+        return f"the field type has {len(p.rows)} frequencies; the kernel takes at most {MAX_F}."
+    if p.width > MAX_D:
+        return f"the field is {p.width} wide; the kernel takes at most {MAX_D}."
+    if p.max_order > edges.max_frequency:
+        return f"the kernel reads phases up to order {p.max_order} and the edges tabulate them up to order {edges.max_frequency}."
     if edges.n_edges == 0:
-        return False
-    slots = geometry(edges, head.cutoff, head.window, x.dtype).max_degree
-    smem_backward = (p.width + 2 * slots + (THREADS // 32)) * torch.finfo(x.dtype).bits // 8
-    limit = MAX_SMEM
-    if x.device.type == "cuda":
-        limit = getattr(torch.cuda.get_device_properties(x.device), "shared_memory_per_block_optin", MAX_SMEM)
-    return slots <= MAX_SLOTS and smem_backward <= limit
+        return "the edge set is empty."
+    return None
 
 
 def enabled_depthwise(conv: Any, x: Any, edges: Any) -> bool:
-    """Whether ``SO2Convolution._aggregate`` takes this path for a depthwise
-    layer: the mode allows the device, the dtype is float32/64, and the
-    layout fits the kernel's bounds (no neighbourhood bound: the walk holds
-    nothing per edge)."""
-    if MODE == "0":
-        return False
-    if MODE != "cpu" and x.device.type != "cuda":
-        return False
-    if x.dtype not in (torch.float32, torch.float64):
-        return False
-    p = plan_depthwise(conv)
-    if len(p.rows) > MAX_F or p.width > MAX_D or p.max_order > edges.max_frequency:
-        return False
-    return edges.n_edges > 0
+    """Whether a depthwise convolution takes the fused walk: :func:`declined_depthwise` gives no reason."""
+    return declined_depthwise(conv, x, edges) is None
 
 
 class Depthwise(torch.autograd.Function):
@@ -402,10 +425,10 @@ def softmax(mhsa: Any, q: Tensor, k: Tensor, edges: Any) -> Tensor:
     from the flat projected queries and keys (``(n_nodes, D)`` each,
     head-major within each frequency): the scores, the window and
     quadrature bias and the per-target softmax of
-    :func:`attention._attend_batched`, in one op per direction."""
+    :func:`graph_attention.attend_stacked`, in one op per direction."""
     p = plan(mhsa)
     g = geometry(edges, mhsa.cutoff, mhsa.heads[0].window, q.dtype)
-    scale = float(mhsa.heads[0]._score_scale)
+    scale = float(mhsa.heads[0].score_scale)
     return Softmax.apply(q.contiguous(), k.contiguous(), g.transport, g.bias, g.inside, descriptors(mhsa, p, q.device),  # type: ignore[no-any-return]
                          g.row_ptr, g.source, p.heads, scale, max(g.max_degree, 1))
 
@@ -413,10 +436,10 @@ def softmax(mhsa: Any, q: Tensor, k: Tensor, edges: Any) -> Tensor:
 def softmax_head(head: Any, q: Tensor, k: Tensor, edges: Any) -> Tensor:
     """One head's attention weights ``(n_edges,)`` over ``edges`` from its
     flat projected queries and keys (``(n_nodes, dim rho_attn)`` each):
-    :func:`softmax` with one head, for ``SO2Attention._attend``."""
+    :func:`softmax` with one head, for :func:`graph_attention.attend`."""
     p = plan_head(head)
     g = geometry(edges, head.cutoff, head.window, q.dtype)
-    scale = float(head._score_scale)
+    scale = float(head.score_scale)
     alpha = Softmax.apply(q.contiguous(), k.contiguous(), g.transport, g.bias, g.inside, descriptors(head, p, q.device),
                           g.row_ptr, g.source, 1, scale, max(g.max_degree, 1))
     return alpha.reshape(-1)  # type: ignore[no-any-return]

@@ -17,6 +17,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
@@ -32,6 +33,9 @@ from gm_attention.discretization.edge_geometry import (
 from gm_attention.discretization.frames import build_tangent_frames
 from gm_attention.discretization.grid import SphericalGrid
 
+if TYPE_CHECKING:  # the stencil plans live in the layer package, which imports this one
+    from gm_attention.nn.stencil_plan import StencilPlans
+
 
 @dataclass(frozen=True, slots=True)
 class TensorGridLevel:
@@ -41,7 +45,14 @@ class TensorGridLevel:
     on this level (attention, depthwise convolution), or ``None`` for a
     level nothing runs on, such as the input/output level of a SegFormer
     chain, which only sources the first restriction and receives every
-    interpolation.
+    interpolation. ``plans`` optionally holds the same operators' stencil
+    plans (:class:`~gm_attention.nn.stencil_plan.StencilPlans`, one per
+    radius of the discretization) for a tensor grid in the coordinate gauge,
+    on which a model evaluates them on the dense fixed-grid layout instead;
+    a level without plans runs on the graph path. A level of a tiled
+    hierarchy (:meth:`TensorGridHierarchy.tile`) keeps the plans of one
+    copy and counts the copies: its fields hold the samples' nodes
+    sample-major, which a model views as a leading batch axis for the plans.
     """
 
     #: ``(nlat, nlon)`` for a tensor-product grid; ``(subdivisions,)`` for an icosphere.
@@ -50,6 +61,21 @@ class TensorGridLevel:
     grid: SphericalGrid
     frames: Tensor  # (n_nodes, 3, 2)
     discretization: SphericalDiscretization | None
+    plans: StencilPlans | None = None
+    #: Samples this level is a disjoint union of (:meth:`TensorGridHierarchy.tile`); the plans are one sample's.
+    copies: int = 1
+
+    @property
+    def nodes_per_copy(self) -> int:
+        """The nodes of one sample: :attr:`n_nodes` over :attr:`copies`."""
+        return self.grid.n_nodes // self.copies
+
+    @property
+    def local(self) -> SphericalDiscretization | StencilPlans | None:
+        """What a layer on this level aggregates over: the plans when the
+        level has them, else the discretization; what a model hands to
+        its blocks."""
+        return self.plans if self.plans is not None else self.discretization
 
     @property
     def n_nodes(self) -> int:
@@ -93,7 +119,11 @@ class TensorGridHierarchy:
         level and every transfer tiled, so ``count`` panoramas run through a
         model as one graph, each aggregating within its own copy. Node
         ``b * n + i`` of a level is node ``i`` of sample ``b``.
-        ``count == 1`` returns ``self``."""
+        ``count == 1`` returns ``self``. The union is not a tensor grid, so a
+        level keeps the stencil plans of one sample and counts the copies
+        (:attr:`TensorGridLevel.copies`): a model runs the plans on the
+        union's fields viewed as ``(count, n, ...)``, the same function as
+        ``count`` single calls."""
         count = int(count)
         if count == 1:
             return self
@@ -104,6 +134,8 @@ class TensorGridHierarchy:
                 grid=level.grid.tile(count),
                 frames=level.frames.repeat(count, 1, 1),
                 discretization=None if level.discretization is None else level.discretization.tile(count),
+                plans=level.plans,
+                copies=level.copies * count,
             )
             for level in self.levels
         )
@@ -133,6 +165,8 @@ class TensorGridHierarchy:
                         None if level.discretization is None
                         else level.discretization.to(device=device)
                     ),
+                    plans=None if level.plans is None else level.plans.to(device=device),
+                    copies=level.copies,
                 )
                 for level in self.levels
             ),

@@ -4,34 +4,73 @@
 evaluated per edge, satisfying
 
     W_V(gv) = rho_out(g) W_V(v) rho_in(g)^{-1}  for all g in SO(2).
+
+Between the frequencies ``n`` of the input and ``m`` of the output the constraint leaves, in complex
+coordinates ``z`` of a ``rho_n`` copy and polar coordinates ``(r, phi)`` of the offset ``v``,
+
+    (n, m) = (0, 0):    C(r) x                                              (real)
+    n = 0, m >= 1:      e^{i m phi} A(r) x
+    n >= 1, m = 0:      Re[ conj(A(r)) e^{-i n phi} z ]
+    n, m >= 1:          A(r) e^{i (m - n) phi} z + B(r) e^{i (m + n) phi} conj(z)
+
+with free radial coefficient functions ``A, B`` (complex) and ``C`` (real), one per pair of copies. A mode
+``e^{ik phi}`` carries the factor ``(r / cutoff)^|k|``, which makes the kernel smooth through the origin, where
+it reduces to an intertwiner. The radial functions are the MLP of :mod:`gm_attention.nn.radial`; the input is
+transported into the target's gauge before the kernel acts (:func:`transport_field`).
+
+The module is the kernel and every way a layer evaluates it:
+
+- the coefficient **layout**: which columns of the radial heads' outputs belong to which block
+  (:class:`KernelLayout`, :attr:`SO2SteerableKernel.layout`), the contract for modules that assemble the kernel
+  their own way;
+- the **direct** order, :meth:`SO2SteerableKernel.forward`: one coefficient block per edge, applied to the
+  edge's transported input (:meth:`~SO2SteerableKernel._contract_pairs`); and :func:`evaluate_stacked`, the same
+  for several kernels on the same edges in one pass, as a batched multi-head attention needs;
+- the **factored** order, :meth:`SO2SteerableKernel.factored_messages`: the readout is linear in the radial
+  features ``h``, so ``(sum_t h_t W_t) v = sum_t h_t (W_t v)`` and the channel mixing ``W_t v_j`` is paid once
+  per node (:meth:`~SO2SteerableKernel.node_products`) and only combined on the edges;
+- :func:`aggregate_messages`: each target's weighted sum of the messages by a named implementation, the value
+  half of an attention and the whole of a convolution. Which implementation runs is chosen in
+  :mod:`gm_attention.nn.routing`, not here.
+
+``tests/nn/test_kernels.py`` checks the kernel against the dense real-arithmetic references of
+``tests/support``, ``tests/nn/test_factored_kernel.py`` the factored order against the direct one, and
+``tests/nn/test_kernel_evaluations.py`` the stacked evaluation, the aggregation and the layout.
 """
 
 from __future__ import annotations
 
 import itertools
-import math
 import os
-from collections.abc import Sequence
-from typing import Literal
+from collections.abc import Callable, Mapping, Sequence
+from typing import Literal, NamedTuple
 
 import torch
 from torch import Tensor, nn
 
 from gm_attention.discretization.edge_geometry import EdgeGeometry, cutoff_tolerance
+from gm_attention.nn import fused_factored
+from gm_attention.nn._scatter import gather_to_edges, weighted_segment_sum
+from gm_attention.nn.radial import (
+    RadialBasisKind,
+    RadialReadout,
+    _GaussianRadialBasis,
+    radial_power_table,
+    stacked_radial_coefficients,
+    stacked_radial_features,
+)
 from gm_attention.representations import so2
-
-#: Parameterization of the radial coefficient functions; ``"gaussian"`` is a Gaussian basis followed by an MLP.
-RadialBasisKind = Literal["gaussian"]
-
 from gm_attention.representations.field_type import (
     SO2FeatureField,
     SO2FieldType,
 )
 
-#: Rows per block of the blocked weight gradient (see :class:`_SplitKLinear`).
-SPLIT_K_ROWS = 16384
-#: ``GM_SPLIT_K_BACKWARD=0`` routes :func:`split_k_linear` through the plain autograd linear map instead of the blocked weight gradient.
-SPLIT_K_BACKWARD = os.environ.get("GM_SPLIT_K_BACKWARD", "1") != "0"
+#: How a layer forms each target's weighted sum of a kernel's messages (:func:`aggregate_messages`):
+#: ``"direct"`` reads out one coefficient block per edge (:meth:`SO2SteerableKernel.forward`); ``"factored"``
+#: mixes channels on the nodes and combines on the edges (:meth:`SO2SteerableKernel.factored_messages`);
+#: ``"fused-factored"`` is the factored order and the weighted segment sum as one op per direction
+#: (:mod:`gm_attention.nn.fused_factored`).
+ValueImplementation = Literal["direct", "factored", "fused-factored"]
 
 #: ``GM_APPLY_BACKWARD=0`` gives the block contraction :func:`_apply` autograd's backward instead of :class:`_BlockApply`'s (same gradients to summation order).
 APPLY_BACKWARD = os.environ.get("GM_APPLY_BACKWARD", "1") != "0"
@@ -46,75 +85,31 @@ def factored_enabled() -> bool:
     return FACTORED
 
 
-def _blocked_weight_gradient(grad_out: Tensor, x: Tensor, rows: int) -> Tensor:
-    """``grad_out^T @ x`` over the row axis, as one batched product per block of
-    ``rows`` rows plus a remainder, summed: ``(..., n, w) x (..., n, k) -> (..., w, k)``.
-    Row blocks are views of the operands."""
-    n = x.shape[-2]
-    blocks = n // rows
-    if blocks < 2:
-        return torch.matmul(grad_out.transpose(-1, -2), x)
-    lead = x.shape[:-2]
-    full = blocks * rows
-    go = grad_out[..., :full, :].reshape(*lead, blocks, rows, grad_out.shape[-1])
-    xb = x[..., :full, :].reshape(*lead, blocks, rows, x.shape[-1])
-    grad_w = torch.matmul(go.transpose(-1, -2), xb).sum(dim=-3)  # (..., w, k)
-    if full < n:
-        grad_w = grad_w + torch.matmul(grad_out[..., full:, :].transpose(-1, -2), x[..., full:, :])
-    return grad_w
+class KernelLayout(NamedTuple):
+    """Where each coefficient block sits in a steerable kernel's readout.
 
-
-class _SplitKLinear(torch.autograd.Function):
-    """``x @ weight^T + bias`` with a blocked weight gradient.
-
-    Forward is the ordinary linear map (``F.linear`` for a 2-D weight, so
-    values are bitwise those of ``nn.Linear``; a matmul plus bias for a
-    weight with leading axes). Backward differs from autograd's only in
-    the weight gradient's summation order, see :func:`_blocked_weight_gradient`.
+    The kernel's own evaluations read this layout from its private tables;
+    the modules that evaluate the kernel their own way (the fused factored
+    kernel, the stencil path's slot matrices, the fixed-grid reference) read
+    it here, through :attr:`SO2SteerableKernel.layout`. A block is a triple
+    ``(n, m, role)``: the input frequency, the output frequency and
+    ``"linear"`` (the coefficient ``A = C_1 + i C_2``), ``"antilinear"``
+    (``B = C_3 + i C_4``, for ``n, m >= 1``) or ``"real"`` (the ``(0, 0)``
+    block, the real head's whole output, rows ordered ``(b_0, a_0)``).
     """
 
-    @staticmethod
-    def forward(ctx: object, x: Tensor, weight: Tensor, bias: Tensor | None) -> Tensor:  # type: ignore[override]
-        ctx.save_for_backward(x, weight)  # type: ignore[attr-defined]
-        ctx.has_bias = bias is not None  # type: ignore[attr-defined]
-        if weight.ndim == 2:
-            return torch.nn.functional.linear(x, weight, bias)
-        out = torch.matmul(x, weight.transpose(-1, -2))
-        return out if bias is None else out + bias.unsqueeze(-2)
-
-    @staticmethod
-    def backward(ctx: object, grad_out: Tensor) -> tuple[Tensor | None, Tensor | None, Tensor | None]:  # type: ignore[override]
-        x, weight = ctx.saved_tensors  # type: ignore[attr-defined]
-        needs_x, needs_w, needs_b = ctx.needs_input_grad  # type: ignore[attr-defined]
-        grad_x = torch.matmul(grad_out, weight) if needs_x else None
-        grad_w = _blocked_weight_gradient(grad_out, x, SPLIT_K_ROWS) if needs_w else None
-        grad_b = grad_out.sum(dim=-2) if (needs_b and ctx.has_bias) else None  # type: ignore[attr-defined]
-        return grad_x, grad_w, grad_b
-
-
-def split_k_linear(x: Tensor, weight: Tensor, bias: Tensor | None) -> Tensor:
-    """``x @ weight^T + bias`` on ``(..., n, k)`` with the blocked weight gradient
-    of :class:`_SplitKLinear` when :data:`SPLIT_K_BACKWARD` is set, the plain
-    autograd map otherwise. A weight with leading axes applies per leading
-    index (the batched attention's stacked per-head weights)."""
-    if SPLIT_K_BACKWARD:
-        return _SplitKLinear.apply(x, weight, bias)  # type: ignore[no-any-return]
-    if weight.ndim == 2:
-        return torch.nn.functional.linear(x, weight, bias)
-    out = torch.matmul(x, weight.transpose(-1, -2))
-    return out if bias is None else out + bias.unsqueeze(-2)
-
-
-def apply_radial_trunk(trunk: nn.Sequential, embedding: Tensor) -> Tensor:
-    """A radial trunk (``Linear``/``SiLU`` pairs) on ``(..., n_edges, n_basis)``,
-    every linear layer through :func:`split_k_linear`."""
-    hidden = embedding
-    for layer in trunk:
-        if isinstance(layer, nn.Linear):
-            hidden = split_k_linear(hidden, layer.weight, layer.bias)
-        else:
-            hidden = layer(hidden)
-    return hidden
+    #: The phase-carrying blocks in the complex head's column order.
+    order: tuple[tuple[int, int, str], ...]
+    #: The width of each block of ``order``: ``2 b_m a_n`` reals, rows ordered ``(b_m, a_n, re/im)``.
+    widths: tuple[int, ...]
+    #: Each phase-carrying block's column range in the complex head's output.
+    ranges: Mapping[tuple[int, int, str], slice]
+    #: Each phase-carrying block's radial power: ``|k|`` of the harmonic ``e^{ik phi}`` it multiplies.
+    powers: Mapping[tuple[int, int, str], int]
+    #: The largest radial power: :func:`radial_power_table` needs ``max_power + 1`` columns.
+    max_power: int
+    #: Every block in readout order, the real ``(0, 0)`` block (when the types have it) first.
+    blocks: tuple[tuple[int, int, str], ...]
 
 
 class _BlockApply(torch.autograd.Function):
@@ -153,6 +148,14 @@ def _apply(matrices: Tensor, vectors: Tensor) -> Tensor:
     return (matrices * vectors.unsqueeze(-2)).sum(-1)
 
 
+def _apply_stacked(matrices: Tensor, vectors: Tensor) -> Tensor:
+    """:func:`_apply` for several kernels' blocks on one vector per edge:
+    ``matrices`` is ``(n_kernels, n_edges, b, a)``, ``vectors``
+    ``(n_edges, a)``, the result ``(n_kernels, n_edges, b)``, with autograd's
+    backward."""
+    return (matrices * vectors.unsqueeze(0).unsqueeze(-2)).sum(-1)
+
+
 def transport_field(
     field: SO2FeatureField,
     edges: EdgeGeometry,
@@ -188,50 +191,7 @@ def transport_field(
 
         return SO2FeatureField(field.field_type, transported)
 
-class _GaussianRadialBasis(nn.Module):
-    """Fixed Gaussian radial-basis embedding of ``s = (r/cutoff)^2``.
-
-    Centers are evenly spaced over ``[0, 1]`` in ``s``; the width is the
-    center spacing. The parameterization in ``r^2`` rather than ``r`` makes
-    the radial functions built on it smooth in Cartesian tangent coordinates
-    through the origin (module docstring).
-    """
-
-    centers: Tensor
-
-    def __init__(
-        self,
-        n_basis: int,
-        cutoff: float,
-        *,
-        dtype: torch.dtype | None = None,
-        device: torch.device | str | None = None,
-    ) -> None:
-        super().__init__()
-
-        if n_basis < 1:
-            raise ValueError(f"n_basis must be at least 1, got {n_basis}.")
-
-        if not (math.isfinite(cutoff) and cutoff > 0.0):
-            raise ValueError(f"cutoff must be finite and positive, got {cutoff}.")
-
-        self.cutoff = float(cutoff)
-        self.n_basis = n_basis
-        self.width = 1.0 / max(n_basis - 1, 1)
-
-        centers = torch.linspace(0.0, 1.0, n_basis, dtype=dtype, device=device)
-        self.register_buffer("centers", centers)  # (n_basis,)
-
-    def forward(self, r: Tensor) -> Tensor:  # (...,) -> (..., n_basis)
-        # phi_k(s) = exp(-(s - mu_k)^2 / (2 sigma^2)), s = (r/cutoff)^2. The
-        # product rather than .pow(2) keeps the derivative at r = 0 a finite 0.
-        normalized = r / self.cutoff
-        s = normalized * normalized
-        difference = s.unsqueeze(-1) - self.centers  # (..., n_basis)
-        return torch.exp(-0.5 * (difference / self.width) ** 2)
-
-
-class SO2SteerableKernel(nn.Module):
+class SO2SteerableKernel(RadialReadout, nn.Module):
     """A gauge-equivariant, geometric offset-dependent value transformation.
 
     Parameters
@@ -418,6 +378,16 @@ class SO2SteerableKernel(nn.Module):
             else None
         )
 
+        #: The coefficient layout as other modules read it; see :class:`KernelLayout`.
+        self.layout = KernelLayout(
+            order=tuple(self._coefficient_order),
+            widths=tuple(self._coefficient_widths),
+            ranges=self._pair_ranges,
+            powers=self._pair_powers,
+            max_power=self._max_column_power,
+            blocks=tuple(self._blocks()),
+        )
+
     def forward(self, x: SO2FeatureField, edges: EdgeGeometry) -> SO2FeatureField:
         """Apply the kernel to source features, producing one message per edge.
 
@@ -488,6 +458,197 @@ class SO2SteerableKernel(nn.Module):
                 )
 
             self._validated_edge_geometry_ids.add(id(edges))
+
+    # ------------------------------------------------------------------
+    # The direct evaluation: one coefficient block per edge
+    # ------------------------------------------------------------------
+
+    def _forward_general(
+        self,
+        x: SO2FeatureField,
+        edges: EdgeGeometry,
+    ) -> SO2FeatureField:
+        """The steerable block formula of the module docstring, in complex
+        form, on every edge: uniform over the support including ``r = 0``,
+        where the ``r^|k|`` scaling leaves an intertwiner. The radial MLP
+        gives each edge its coefficients; :meth:`_contract_pairs` applies
+        them."""
+        with torch.profiler.record_function("gm::kernel/radial"):
+            hidden = self.radial_features(edges.distances)  # (n_edges, trunk_width)
+        real_coefficients, complex_coefficients = self.radial_coefficients(hidden)
+        return SO2FeatureField(
+            self.field_type_out, self._contract_pairs(real_coefficients, complex_coefficients, x, edges, _apply)
+        )
+
+    def _contract_pairs(
+        self,
+        real_coefficients: Tensor | None,
+        complex_coefficients: Tensor | None,
+        x: SO2FeatureField,
+        edges: EdgeGeometry,
+        apply: Callable[[Tensor, Tensor], Tensor],
+    ) -> dict[int, Tensor]:
+        """Apply per-edge radial coefficients to the edge-gathered input,
+        frequency pair by frequency pair: the steerable block formula.
+
+        The coefficients are ``(*lead, n_edges, width)`` in this kernel's
+        layout, with ``lead`` empty for one kernel (:meth:`_forward_general`,
+        ``apply`` = :func:`_apply`) or ``(n_kernels,)`` for several kernels
+        of this layout on the same edges (:func:`evaluate_stacked`, ``apply``
+        = :func:`_apply_stacked`); the input is transported once and shared.
+        Returns, per output frequency, ``(*lead, n_edges, b_m)`` at frequency
+        ``0`` and ``(*lead, n_edges, b_m, 2)`` above it.
+        """
+        reference = real_coefficients if real_coefficients is not None else complex_coefficients
+        assert reference is not None
+        lead = tuple(reference.shape[:-2])
+        n_edges = edges.n_edges
+        real_dtype = x.dtype
+        complex_dtype = so2.complex_dtype(real_dtype)
+
+        coefficient_chunks = (
+            dict(
+                zip(
+                    self._coefficient_order,
+                    torch.split(complex_coefficients, self._coefficient_widths, dim=-1),
+                    strict=True,
+                )
+            )
+            if complex_coefficients is not None
+            else None
+        )
+        # The regularity condition: an e^{ik phi} mode's coefficient vanishes
+        # like r^|k|, applied to each role's contracted output (_radial_powers).
+        # The real head is the k = 0 block and needs no such factor.
+        radial_powers = (
+            self._radial_powers(edges.distances)
+            if complex_coefficients is not None
+            else None
+        )
+
+        # Transport every input frequency into the target gauge once, up front.
+        transported_field = transport_field(x, edges)
+
+        transported: dict[int, Tensor] = {
+            frequency_n: (
+                transported_field[0]  # (n_edges, a_0) real
+                if frequency_n == 0
+                else so2.as_complex(transported_field[frequency_n])  # (n_edges, a_n) complex
+            )
+            for frequency_n in self.field_type_in.frequencies
+        }
+
+        def role_scale(frequency_n: int, frequency_m: int, role: str) -> Tensor:
+            """``(r/cutoff)^p`` for one role, shaped to broadcast over ``b_m``."""
+            assert radial_powers is not None
+            power = self._pair_powers[(frequency_n, frequency_m, role)]
+            return radial_powers[:, power].unsqueeze(-1)  # (n_edges, 1)
+
+        outputs: dict[int, Tensor] = {}
+
+        with torch.profiler.record_function("gm::kernel/pairs"):
+            for frequency_m in self.field_type_out.frequencies:
+                multiplicity_out = self.field_type_out.multiplicity(frequency_m)
+                accumulator = torch.zeros(
+                    *lead,
+                    n_edges,
+                    multiplicity_out,
+                    dtype=real_dtype if frequency_m == 0 else complex_dtype,
+                    device=x.device,
+                )
+
+                for frequency_n in self.field_type_in.frequencies:
+                    multiplicity_in = self.field_type_in.multiplicity(frequency_n)
+
+                    if frequency_n == 0 and frequency_m == 0:
+                        assert real_coefficients is not None
+                        matrix = real_coefficients.reshape(
+                            *lead, n_edges, multiplicity_out, multiplicity_in
+                        )
+                        contribution = apply(
+                            matrix, transported[0]
+                        )  # (*lead, n_edges, b_0) real
+                        accumulator = accumulator + contribution
+                        continue
+
+                    assert coefficient_chunks is not None
+                    linear_matrix = so2.as_complex(
+                        coefficient_chunks[(frequency_n, frequency_m, "linear")].reshape(
+                            *lead, n_edges, multiplicity_out, multiplicity_in, 2
+                        )
+                    )  # (*lead, n_edges, b_m, a_n) complex
+
+                    if frequency_n == 0:  # frequency_m >= 1
+                        # (n = 0, m >= 1): V(phi) x0 = e^{i m phi} (A x0), A = C_1 + i C_2;
+                        # x0 is real (rho_0 trivial) and is promoted to complex.
+                        source = transported[0].to(complex_dtype)  # (n_edges, a_0)
+                        phase = edges.angular_harmonic(frequency_m).unsqueeze(-1)
+                        contribution = phase * apply(
+                            linear_matrix, source
+                        )  # (*lead, n_edges, b_m) complex
+                        contribution = contribution * role_scale(
+                            frequency_n, frequency_m, "linear"
+                        )
+                    elif frequency_m == 0:  # frequency_n >= 1
+                        # (n >= 1, m = 0): V(phi) z = Re[ conj(A) e^{-i n phi} z ], the real
+                        # pairing against the row basis {e_1^T rho_n(r_phi)^{-1}, e_2^T rho_n(r_phi)^{-1}}.
+                        phase = edges.angular_harmonic(-frequency_n).unsqueeze(-1)
+                        rotated = phase * transported[frequency_n]  # (n_edges, a_n)
+                        # Re[conj(A) r] = Re[A conj(r)]: the narrow input is
+                        # conjugated, not the block.
+                        contribution = apply(
+                            linear_matrix, rotated.conj()
+                        ).real  # (*lead, n_edges, b_0) real
+                        # A real scalar commutes with taking the real part.
+                        contribution = contribution * role_scale(
+                            frequency_n, frequency_m, "linear"
+                        )
+                    else:  # frequency_n, frequency_m >= 1
+                        # V_{m<-n}(r,phi) z = A(r) e^{i(m-n)phi} z + B(r) e^{i(m+n)phi} conj(z):
+                        # a real linear map C -> C is a z + b conj(z) for some a, b in C.
+                        antilinear_matrix = so2.as_complex(
+                            coefficient_chunks[
+                                (frequency_n, frequency_m, "antilinear")
+                            ].reshape(*lead, n_edges, multiplicity_out, multiplicity_in, 2)
+                        )  # (*lead, n_edges, b_m, a_n) complex
+
+                        linear_phase = edges.angular_harmonic(
+                            frequency_m - frequency_n
+                        ).unsqueeze(-1)
+                        antilinear_phase = edges.angular_harmonic(
+                            frequency_m + frequency_n
+                        ).unsqueeze(-1)
+
+                        # |m - n| and m + n differ: each term takes its own radial scalar.
+                        linear_term = apply(
+                            linear_matrix, linear_phase * transported[frequency_n]
+                        ) * role_scale(frequency_n, frequency_m, "linear")
+                        antilinear_term = apply(
+                            antilinear_matrix,
+                            antilinear_phase * transported[frequency_n].conj(),
+                        ) * role_scale(frequency_n, frequency_m, "antilinear")
+
+                        contribution = linear_term + antilinear_term  # (*lead, n_edges, b_m)
+
+                    accumulator = accumulator + contribution
+
+                outputs[frequency_m] = (
+                    accumulator if frequency_m == 0 else so2.as_real(accumulator)
+                )
+
+        return outputs
+
+    def _radial_powers(self, distances: Tensor) -> Tensor:
+        """``(r/cutoff)^p`` for every ``p`` this kernel needs, ``(n_edges, max_power + 1)``
+        (:func:`radial_power_table`).
+
+        One column per distinct power: each role's slice carries a single
+        power (``|m - n|`` for a linear block, ``m + n`` for an antilinear
+        one), applied to that role's contracted ``(n_edges, b_m)`` output,
+        since a per-edge scalar commutes with the contraction,
+        ``(s A) v = s (A v)``.
+        """
+        return radial_power_table(distances, self.radial_basis.cutoff, self._max_column_power)
 
     # ------------------------------------------------------------------
     # The factored evaluation: channel mixing on nodes, combination on edges
@@ -602,15 +763,11 @@ class SO2SteerableKernel(nn.Module):
                     products[block] = piece
         return products
 
-    def _trunk_hidden(self, edges: EdgeGeometry) -> Tensor:
-        """The radial trunk's features on the edges, ``(n_edges, T)``."""
-        return apply_radial_trunk(self.radial_trunk, self.radial_basis(edges.distances))
-
     def _trunk_features(self, edges: EdgeGeometry) -> tuple[Tensor, Tensor | None]:
         """The per-edge ``h~ = (1, h)`` of the radial trunk, ``(n_edges, T + 1)``
         (the bias rides on the constant feature), and the radial powers
         ``(n_edges, max_power + 1)`` (``None`` without complex blocks)."""
-        hidden = self._trunk_hidden(edges)  # (n_edges, T)
+        hidden = self.radial_features(edges.distances)  # (n_edges, T)
         ones = torch.ones(hidden.shape[0], 1, dtype=hidden.dtype, device=hidden.device)
         h = torch.cat([ones, hidden], dim=-1)
         radial_powers = self._radial_powers(edges.distances) if self.complex_head is not None else None
@@ -659,17 +816,35 @@ class SO2SteerableKernel(nn.Module):
         from ``T`` features is replaced by a ``T + 1``-term combination of
         ``b_m``-vectors, and the mixing ``W_t v_j`` is paid once per node.
         ``x`` is the node field (``batch_shape == (n_nodes,)``), unlike
-        :meth:`forward`'s edge-gathered input. Under ``GM_FUSED_FACTORED``
-        the call is one fused kernel, forward and backward
+        :meth:`forward`'s edge-gathered input. This entry point chooses the
+        implementation itself: under ``GM_FUSED_FACTORED``, where
+        :func:`~gm_attention.nn.fused_factored.enabled`, the call is one
+        fused kernel, forward and backward
         (:mod:`gm_attention.nn.fused_factored`), the edges grouped by source
-        (``groups``, cached per chunk by the callers).
+        (``groups``, cached per chunk by the callers); otherwise it is
+        :meth:`factored_messages`.
         """
-        if x.field_type != self.field_type_in:
-            raise ValueError(f"Expected a field of type {self.field_type_in!r}, got {x.field_type!r}.")
-        from gm_attention.nn import fused_factored
-
+        self._validate_node_field_type(x)
         if fused_factored.enabled(self, x, edges):
             return fused_factored.forward(self, x, edges, products, groups)
+        return self.factored_messages(x, edges, products)
+
+    def _validate_node_field_type(self, x: SO2FeatureField) -> None:
+        if x.field_type != self.field_type_in:
+            raise ValueError(f"Expected a field of type {self.field_type_in!r}, got {x.field_type!r}.")
+
+    def factored_messages(
+        self,
+        x: SO2FeatureField,
+        edges: EdgeGeometry,
+        products: dict[tuple[int, int, str], Tensor] | None = None,
+    ) -> SO2FeatureField:
+        """The messages of :meth:`forward_factored` in eager PyTorch: the
+        node-side mixes gathered along ``edges.source_index``, each block's
+        ``sum_t h~_t (W_t v_j)`` under its phase and radial power, summed
+        into its output frequency. One message per edge, ``(n_edges,)`` of
+        the output type."""
+        self._validate_node_field_type(x)
         if products is None:
             products = self.node_products(x)
         n_edges = edges.n_edges
@@ -712,207 +887,20 @@ class SO2SteerableKernel(nn.Module):
         ``sum_{e -> i} weights_e message_e``: the node field ``(n_targets,)``
         of the output type (``n_targets`` from ``edges.row_ptr``), what a
         layer forms from the messages under its attention weights or its
-        window times quadrature weight. Under ``GM_FUSED_FACTORED`` the
-        rows, the weighted segment sum and the backward through the target
-        index are one op (:class:`~gm_attention.nn.fused_factored.FactoredAggregate`:
+        window times quadrature weight. Like :meth:`forward_factored`, this
+        entry point chooses the implementation itself
+        (:func:`~gm_attention.nn.fused_factored.enabled`) and hands it to
+        :func:`aggregate_messages`: under ``GM_FUSED_FACTORED`` the rows, the
+        weighted segment sum and the backward through the target index are
+        one op (:class:`~gm_attention.nn.fused_factored.FactoredAggregate`:
         no weighted per-edge tensor exists in either direction); otherwise
-        the messages are weighted and summed here, per frequency.
+        the messages are weighted and summed per frequency. The layers, which
+        have chosen already, call :func:`aggregate_messages` directly.
         """
-        from gm_attention.nn import fused_factored
-        from gm_attention.nn._scatter import scatter_add_to_nodes
-
-        if fused_factored.enabled(self, x, edges):
-            return fused_factored.forward_aggregated(self, x, edges, weights, products, groups)
-        messages = self.forward_factored(x, edges, products, groups)
-        outputs: dict[int, Tensor] = {}
-        for frequency in self.field_type_out.frequencies:
-            message = messages[frequency]  # (n_edges, b_m[, 2])
-            per_edge_weight = weights.reshape(edges.n_edges, *([1] * (message.ndim - 1)))
-            outputs[frequency] = scatter_add_to_nodes(per_edge_weight * message, edges.row_ptr)
-        return SO2FeatureField(self.field_type_out, outputs)
-
-    def _radial_powers(self, distances: Tensor) -> Tensor:
-        """``(r/cutoff)^p`` for every ``p`` this kernel needs, ``(n_edges, max_power + 1)``.
-
-        One column per distinct power: each role's slice carries a single
-        power (``|m - n|`` for a linear block, ``m + n`` for an antilinear
-        one), applied to that role's contracted ``(n_edges, b_m)`` output,
-        since a per-edge scalar commutes with the contraction,
-        ``(s A) v = s (A v)``. Built by repeated multiplication rather than
-        ``pow``, whose backward for ``x ** 0`` is ``nan`` at ``r = 0``.
-        """
-        normalized = distances / self.radial_basis.cutoff  # (n_edges,)
-
-        table = [torch.ones_like(normalized)]
-        for _ in range(self._max_column_power):
-            table.append(table[-1] * normalized)
-
-        return torch.stack(table, dim=-1)  # (n_edges, max_power + 1)
-
-    def _forward_general(
-        self,
-        x: SO2FeatureField,
-        edges: EdgeGeometry,
-    ) -> SO2FeatureField:
-        """The steerable block formula of the module docstring, in complex
-        form, on every edge: uniform over the support including ``r = 0``,
-        where the ``r^|k|`` scaling leaves an intertwiner."""
-        from gm_attention.nn import fused_pairs
-
-        if fused_pairs.enabled(self, x, edges):
-            return fused_pairs.forward_general(self, x, edges)
-
-        n_edges = edges.n_edges
-        real_dtype = x.dtype
-        complex_dtype = so2.complex_dtype(real_dtype)
-
-        with torch.profiler.record_function("gm::kernel/radial"):
-            embedding = self.radial_basis(edges.distances)  # (n_edges, n_basis)
-            hidden = apply_radial_trunk(self.radial_trunk, embedding)  # (n_edges, trunk_width)
-
-        complex_coefficients = (
-            split_k_linear(hidden, self.complex_head.weight, self.complex_head.bias)
-            if self.complex_head is not None
-            else None
+        implementation: ValueImplementation = "fused-factored" if fused_factored.enabled(self, x, edges) else "factored"
+        return SO2FeatureField(
+            self.field_type_out, aggregate_messages(self, x, edges, weights, implementation, products, groups)
         )
-        coefficient_chunks = (
-            dict(
-                zip(
-                    self._coefficient_order,
-                    torch.split(complex_coefficients, self._coefficient_widths, dim=1),
-                    strict=True,
-                )
-            )
-            if complex_coefficients is not None
-            else None
-        )
-        # The regularity condition: an e^{ik phi} mode's coefficient vanishes
-        # like r^|k|, applied to each role's contracted output (_radial_powers).
-        radial_powers = (
-            self._radial_powers(edges.distances)
-            if complex_coefficients is not None
-            else None
-        )
-
-        # The real head is the k = 0 block and needs no such factor.
-        real_coefficients = (
-            split_k_linear(hidden, self.real_head.weight, self.real_head.bias)
-            if self.real_head is not None
-            else None
-        )
-
-        # Transport every input frequency into the target gauge once, up front.
-        transported_field = transport_field(x, edges)
-
-        transported: dict[int, Tensor] = {
-            frequency_n: (
-                transported_field[0]  # (n_edges, a_0) real
-                if frequency_n == 0
-                else so2.as_complex(transported_field[frequency_n])  # (n_edges, a_n) complex
-            )
-            for frequency_n in self.field_type_in.frequencies
-        }
-
-        def role_scale(frequency_n: int, frequency_m: int, role: str) -> Tensor:
-            """``(r/cutoff)^p`` for one role, shaped to broadcast over ``b_m``."""
-            assert radial_powers is not None
-            power = self._pair_powers[(frequency_n, frequency_m, role)]
-            return radial_powers[:, power].unsqueeze(-1)  # (n_edges, 1)
-
-        outputs: dict[int, Tensor] = {}
-
-        pair_scope = torch.profiler.record_function("gm::kernel/pairs")
-        pair_scope.__enter__()
-        for frequency_m in self.field_type_out.frequencies:
-            multiplicity_out = self.field_type_out.multiplicity(frequency_m)
-            accumulator = torch.zeros(
-                n_edges,
-                multiplicity_out,
-                dtype=real_dtype if frequency_m == 0 else complex_dtype,
-                device=x.device,
-            )
-
-            for frequency_n in self.field_type_in.frequencies:
-                multiplicity_in = self.field_type_in.multiplicity(frequency_n)
-
-                if frequency_n == 0 and frequency_m == 0:
-                    assert real_coefficients is not None
-                    matrix = real_coefficients.reshape(
-                        n_edges, multiplicity_out, multiplicity_in
-                    )
-                    contribution = _apply(
-                        matrix, transported[0]
-                    )  # (n_edges, b_0) real
-                    accumulator = accumulator + contribution
-                    continue
-
-                assert coefficient_chunks is not None
-                linear_matrix = so2.as_complex(
-                    coefficient_chunks[(frequency_n, frequency_m, "linear")].reshape(
-                        n_edges, multiplicity_out, multiplicity_in, 2
-                    )
-                )  # (n_edges, b_m, a_n) complex
-
-                if frequency_n == 0:  # frequency_m >= 1
-                    # (n = 0, m >= 1): V(phi) x0 = e^{i m phi} (A x0), A = C_1 + i C_2;
-                    # x0 is real (rho_0 trivial) and is promoted to complex.
-                    source = transported[0].to(complex_dtype)  # (n_edges, a_0)
-                    phase = edges.angular_harmonic(frequency_m).unsqueeze(-1)
-                    contribution = phase * _apply(
-                        linear_matrix, source
-                    )  # (n_edges, b_m) complex
-                    contribution = contribution * role_scale(
-                        frequency_n, frequency_m, "linear"
-                    )
-                elif frequency_m == 0:  # frequency_n >= 1
-                    # (n >= 1, m = 0): V(phi) z = Re[ conj(A) e^{-i n phi} z ], the real
-                    # pairing against the row basis {e_1^T rho_n(r_phi)^{-1}, e_2^T rho_n(r_phi)^{-1}}.
-                    phase = edges.angular_harmonic(-frequency_n).unsqueeze(-1)
-                    rotated = phase * transported[frequency_n]  # (n_edges, a_n)
-                    # Re[conj(A) r] = Re[A conj(r)]: the narrow input is
-                    # conjugated, not the block.
-                    contribution = _apply(
-                        linear_matrix, rotated.conj()
-                    ).real  # (n_edges, b_0) real
-                    # A real scalar commutes with taking the real part.
-                    contribution = contribution * role_scale(
-                        frequency_n, frequency_m, "linear"
-                    )
-                else:  # frequency_n, frequency_m >= 1
-                    # V_{m<-n}(r,phi) z = A(r) e^{i(m-n)phi} z + B(r) e^{i(m+n)phi} conj(z):
-                    # a real linear map C -> C is a z + b conj(z) for some a, b in C.
-                    antilinear_matrix = so2.as_complex(
-                        coefficient_chunks[
-                            (frequency_n, frequency_m, "antilinear")
-                        ].reshape(n_edges, multiplicity_out, multiplicity_in, 2)
-                    )  # (n_edges, b_m, a_n) complex
-
-                    linear_phase = edges.angular_harmonic(
-                        frequency_m - frequency_n
-                    ).unsqueeze(-1)
-                    antilinear_phase = edges.angular_harmonic(
-                        frequency_m + frequency_n
-                    ).unsqueeze(-1)
-
-                    # |m - n| and m + n differ: each term takes its own radial scalar.
-                    linear_term = _apply(
-                        linear_matrix, linear_phase * transported[frequency_n]
-                    ) * role_scale(frequency_n, frequency_m, "linear")
-                    antilinear_term = _apply(
-                        antilinear_matrix,
-                        antilinear_phase * transported[frequency_n].conj(),
-                    ) * role_scale(frequency_n, frequency_m, "antilinear")
-
-                    contribution = linear_term + antilinear_term  # (n_edges, b_m)
-
-                accumulator = accumulator + contribution
-
-            outputs[frequency_m] = (
-                accumulator if frequency_m == 0 else so2.as_real(accumulator)
-            )
-        pair_scope.__exit__(None, None, None)
-
-        return SO2FeatureField(self.field_type_out, outputs)
 
     def extra_repr(self) -> str:
         return (
@@ -921,3 +909,95 @@ class SO2SteerableKernel(nn.Module):
             f"cutoff={self.radial_basis.cutoff:.6g}, "
             f"radial_basis={self.radial_basis_kind}"
         )
+
+
+
+def evaluate_stacked(
+    kernels: Sequence[SO2SteerableKernel],
+    x: SO2FeatureField,
+    edges: EdgeGeometry,
+) -> dict[int, Tensor]:
+    """Several kernels' messages on the same edges, with a leading kernel axis.
+
+    The kernels must share their field types and radial structure, as the
+    value kernels of one multi-head layer's heads do. ``x`` is the input
+    field gathered to edge shape. Returns, per output frequency,
+    ``(n_kernels, n_edges, b_m)`` (frequency 0) or
+    ``(n_kernels, n_edges, b_m, 2)``: the arithmetic of
+    :meth:`SO2SteerableKernel.forward` with a kernel axis, one radial
+    embedding shared by every kernel, one transport of the input, per-kernel
+    trunks and readouts as grouped matmuls over the stacked parameters
+    (:func:`stacked_radial_features`, :func:`stacked_radial_coefficients`),
+    and the pair arithmetic of :meth:`SO2SteerableKernel._contract_pairs`.
+    The same function of the same parameters as one kernel after another,
+    to summation order.
+    """
+    first = kernels[0]
+    first.validate_call(x, edges)
+    with torch.profiler.record_function("gm::kernel/radial"):
+        hidden = stacked_radial_features(kernels, edges.distances)  # (n_kernels, n_edges, trunk_width)
+    real_coefficients, complex_coefficients = stacked_radial_coefficients(kernels, hidden)
+    return first._contract_pairs(real_coefficients, complex_coefficients, x, edges, _apply_stacked)
+
+
+def aggregate_messages(
+    kernel: nn.Module,
+    x: SO2FeatureField,
+    edges: EdgeGeometry,
+    weights: Tensor,
+    implementation: ValueImplementation = "direct",
+    products: dict[tuple[int, int, str], Tensor] | None = None,
+    groups: tuple[Tensor, Tensor, Tensor] | None = None,
+) -> dict[int, Tensor]:
+    """Each target's weighted sum of a kernel's messages, by the named implementation.
+
+    ``y_i = sum_{e -> i} weights_e V(v_e) rho_in(g_e) x_{source(e)}``: the
+    value half of an attention (``weights`` the attention weights) and the
+    whole of a convolution (``weights`` the window times the quadrature
+    weight). The three implementations compute the same sums to summation
+    order; which one runs is the caller's choice, made once in
+    :mod:`gm_attention.nn.routing`.
+
+    Parameters
+    ----------
+    kernel
+        The value kernel; ``"direct"`` takes any kernel that maps an
+        edge-gathered field to messages (also
+        :class:`~gm_attention.nn.depthwise.SO2DepthwiseKernel`), the factored
+        implementations an :class:`SO2SteerableKernel`.
+    x
+        The node field, ``batch_shape == (n_nodes,)``, of the kernel's input
+        type.
+    edges
+        The edges to aggregate over, in the target-major order
+        ``edges.row_ptr`` indexes.
+    weights
+        One scalar per edge, ``(n_edges,)``.
+    implementation
+        See :data:`ValueImplementation`.
+    products
+        The kernel's :meth:`~SO2SteerableKernel.node_products` of ``x``, for
+        the factored implementations, when the caller holds them (a chunked
+        forward computes them once for every chunk); computed here otherwise.
+    groups
+        The edges grouped by source for ``"fused-factored"``
+        (:func:`~gm_attention.nn.fused_factored.source_groups`), when the
+        caller holds them; taken from that module's cache otherwise.
+
+    Returns
+    -------
+    dict[int, Tensor]
+        Per output frequency, ``(n_targets, b_m)`` at frequency ``0`` and
+        ``(n_targets, b_m, 2)`` above it, ``n_targets`` from ``edges.row_ptr``.
+    """
+    if implementation == "direct":
+        # Gather x_j to the edges, one message per edge (the kernel transports), weighted segment sum.
+        messages = kernel(gather_to_edges(x, edges.source_index), edges)  # type_out, (n_edges,)
+        return weighted_segment_sum(messages, weights, edges.row_ptr)
+    if implementation == "factored":
+        messages = kernel.factored_messages(x, edges, products)  # type_out, (n_edges,)
+        return weighted_segment_sum(messages, weights, edges.row_ptr)
+    if implementation == "fused-factored":
+        # The rows, the weighted segment sum and their backward in one op: no weighted per-edge tensor.
+        return fused_factored.forward_aggregated(kernel, x, edges, weights, products, groups).coefficients
+    raise ValueError(f"implementation must be 'direct', 'factored' or 'fused-factored', got {implementation!r}.")

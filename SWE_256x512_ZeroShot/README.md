@@ -16,9 +16,12 @@ degree 85.
 | (depth-1 row) | `gm_attention_full` of `SWE_256x512_Ablation`, borrowed from that bundle's evaluation | L5 icosphere | 491,404 | see that bundle |
 
 Batch 4, 100 epochs, the residual objective with the Coriolis channel as a fourth input, the data protocol of
-the ablation bundle. The SL arm trains with the fused pair-term kernels and chunks keeping their saved tensors
-(`GM_FUSED_PAIRS=1 GM_CHUNK_REMATERIALIZE=0`, exported by `run.sh` for this arm; the same function up to
-floating-point summation order, several times faster and more memory), which needs `nvcc` and a C++17 `g++` on `PATH`.
+the ablation bundle. The SL arm trains with the fused kernels and chunks keeping their saved tensors
+(`GM_FACTORED_KERNEL=1 GM_FUSED_FACTORED=1 GM_FUSED_ATTENTION=1 GM_CHUNK_REMATERIALIZE=0`, exported by `run.sh`
+for this arm; the same function up to floating-point summation order, several times faster and more memory): the
+factored steerable kernel (`src/gm_attention/nn/fused/factored.h`) evaluates the attention values and the
+convolutions with their weighted sums per target as one op, and the attention's scores and softmax are a fused op
+of their own (`fused/attention.h`). Both need `nvcc` and a C++17 `g++` on `PATH`.
 
 ## Learning rates tried (seed 0; best validation 10^3 x L2^2 in parentheses; chosen rate in bold; dagger: stopped early)
 

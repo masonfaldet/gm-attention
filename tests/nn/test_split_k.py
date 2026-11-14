@@ -10,11 +10,12 @@ import torch
 from gm_attention.discretization.discretization import SphericalDiscretization
 from gm_attention.discretization.frames import build_tangent_frames
 from gm_attention.discretization.grids.icosphere import build_icosphere_grid
-from gm_attention.nn import kernels
+from gm_attention.nn import radial
 from gm_attention.nn._scatter import gather_to_edges
 from gm_attention.nn.attention import SO2MHSA
 from gm_attention.nn.convolution import SO2Convolution
-from gm_attention.nn.kernels import SO2SteerableKernel, split_k_linear
+from gm_attention.nn.kernels import SO2SteerableKernel
+from gm_attention.nn.radial import split_k_linear
 from gm_attention.representations.field_type import SO2FeatureField, SO2FieldType
 
 
@@ -27,7 +28,7 @@ def _plain(x, weight, bias):
 @pytest.mark.parametrize("bias", [True, False], ids=["bias", "no-bias"])
 @pytest.mark.parametrize("n", [5, 16, 37, 100], ids=["under-one-block", "one-block", "blocks-plus-remainder", "many-blocks"])
 def test_values_bitwise_and_gradients_to_precision(monkeypatch: pytest.MonkeyPatch, lead, bias, n) -> None:
-    monkeypatch.setattr(kernels, "SPLIT_K_ROWS", 8)
+    monkeypatch.setattr(radial, "SPLIT_K_ROWS", 8)
     generator = torch.Generator().manual_seed(0)
     x = torch.randn(*lead, n, 6, dtype=torch.float64, generator=generator, requires_grad=True)
     weight = torch.randn(*lead, 4, 6, dtype=torch.float64, generator=generator, requires_grad=True)
@@ -47,7 +48,7 @@ def test_values_bitwise_and_gradients_to_precision(monkeypatch: pytest.MonkeyPat
 
 
 def test_the_switch_falls_back_to_plain_autograd(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(kernels, "SPLIT_K_BACKWARD", False)
+    monkeypatch.setattr(radial, "SPLIT_K_BACKWARD", False)
     x = torch.randn(20, 3, dtype=torch.float64, requires_grad=True)
     weight = torch.randn(2, 3, dtype=torch.float64, requires_grad=True)
     out = split_k_linear(x, weight, None)
@@ -81,10 +82,10 @@ def test_kernel_convolution_and_batched_attention_agree_with_plain_autograd(monk
         "attention-batched": SO2MHSA(field_type, 2, cutoff=0.6, batched=True, dtype=torch.float64),
     }
     for name, module in modules.items():
-        monkeypatch.setattr(kernels, "SPLIT_K_BACKWARD", False)
+        monkeypatch.setattr(radial, "SPLIT_K_BACKWARD", False)
         out_plain, grads_plain = _grads(module, x, discretization)
-        monkeypatch.setattr(kernels, "SPLIT_K_BACKWARD", True)
-        monkeypatch.setattr(kernels, "SPLIT_K_ROWS", rows)
+        monkeypatch.setattr(radial, "SPLIT_K_BACKWARD", True)
+        monkeypatch.setattr(radial, "SPLIT_K_ROWS", rows)
         out_blocked, grads_blocked = _grads(module, x, discretization, chunked=name.startswith("attention"))
         for f in field_type.frequencies:
             torch.testing.assert_close(out_blocked[f], out_plain[f], atol=1e-12, rtol=0.0)
@@ -100,9 +101,9 @@ def test_the_bare_kernel_matches_itself_across_the_switch(monkeypatch: pytest.Mo
     edges = discretization.edges_within(0.6)
     x = SO2FeatureField.from_flat(field_type, torch.randn(discretization.n_nodes, field_type.dimension, dtype=torch.float64))
     source = gather_to_edges(x, edges.source_index)
-    monkeypatch.setattr(kernels, "SPLIT_K_ROWS", 29)
+    monkeypatch.setattr(radial, "SPLIT_K_ROWS", 29)
     blocked = kernel(source, edges)
-    monkeypatch.setattr(kernels, "SPLIT_K_BACKWARD", False)
+    monkeypatch.setattr(radial, "SPLIT_K_BACKWARD", False)
     plain = kernel(source, edges)
     for f in field_type.frequencies:
         assert torch.equal(blocked[f], plain[f])
